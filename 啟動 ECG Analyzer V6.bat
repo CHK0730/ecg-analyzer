@@ -7,7 +7,7 @@ exit /b %errorlevel%
 
 :main
 REM ============================================================
-REM  ECG Analyzer V5 啟動器 (Windows)
+REM  ECG Analyzer V6 啟動器 (Windows)
 REM  支援 .abf / .edf / .acq 格式
 REM  雙擊此檔案即可開啟；也可將檔案拖放到此檔案上開啟
 REM  注意：本檔必須是 CRLF 換行（.gitattributes 已設定）。
@@ -58,7 +58,7 @@ REM ── 啟動主程式；輸出／錯誤導入紀錄檔，方便除錯 ─�
 REM ── 若啟動失敗（非正常關閉），顯示錯誤內容 ──
 if errorlevel 1 (
     echo.
-    echo [錯誤] ECG Analyzer V5 啟動失敗，錯誤訊息如下：
+    echo [錯誤] ECG Analyzer V6 啟動失敗，錯誤訊息如下：
     echo ------------------------------------------------------------
     type "%LOG%"
     echo ------------------------------------------------------------

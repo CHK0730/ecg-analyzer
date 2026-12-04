@@ -7,16 +7,16 @@ exit /b %errorlevel%
 
 :main
 REM ============================================================
-REM  ECG Analyzer V5 - Windows 安裝程式
+REM  ECG Analyzer V6 - Windows 安裝程式
 REM  注意：本檔必須是 CRLF 換行（.gitattributes 已設定），
 REM        若用 LF 換行，cmd 會找不到 :main 等標籤而無法執行。
 REM ============================================================
-title ECG Analyzer V5 安裝程式
+title ECG Analyzer V6 安裝程式
 setlocal enabledelayedexpansion
 
 echo.
 echo ================================================
-echo         ECG Analyzer V5 安裝程式 (Windows)
+echo         ECG Analyzer V6 安裝程式 (Windows)
 echo ================================================
 echo.
 
@@ -122,7 +122,7 @@ echo.
 REM ── 建立桌面捷徑 ────────────────────────────────────────────
 echo 建立桌面捷徑...
 
-set "LAUNCHER=%DIR%啟動 ECG Analyzer V5.bat"
+set "LAUNCHER=%DIR%啟動 ECG Analyzer V6.bat"
 
 REM  圖示與 macOS 版相同（ECG Analyzer.ico）。先複製到本機的
 REM  %LOCALAPPDATA%\ECG Analyzer\ 再給捷徑用：程式資料夾若在網路位置
@@ -149,11 +149,11 @@ set "ECG_LNK_ICON=%ICON%,%ICON_IDX%"
 
 powershell -NoProfile -Command ^
     "$d = [Environment]::GetFolderPath('Desktop');" ^
-    "$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'ECG Analyzer V5.lnk'));" ^
+    "$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'ECG Analyzer V6.lnk'));" ^
     "$s.TargetPath = $env:ECG_LNK_TARGET;" ^
     "$s.WorkingDirectory = $env:ECG_LNK_DIR;" ^
     "$s.IconLocation = $env:ECG_LNK_ICON;" ^
-    "$s.Description = 'ECG Analyzer V5';" ^
+    "$s.Description = 'ECG Analyzer V6';" ^
     "$s.Save()" >nul 2>nul
 set "LNK_ERR=%errorlevel%"
 
@@ -161,22 +161,22 @@ REM  重新整理 Windows 的圖示快取，否則捷徑可能還顯示舊圖示
 ie4uinit.exe -show >nul 2>nul
 
 if not "%LNK_ERR%"=="0" (
-    echo [提示] 桌面捷徑建立失敗，可直接雙擊「啟動 ECG Analyzer V5.bat」開啟
+    echo [提示] 桌面捷徑建立失敗，可直接雙擊「啟動 ECG Analyzer V6.bat」開啟
 ) else (
-    echo [OK] 已在桌面建立「ECG Analyzer V5」捷徑
+    echo [OK] 已在桌面建立「ECG Analyzer V6」捷徑
 )
 
 echo.
 echo ================================================
 echo                安裝完成！
 echo ------------------------------------------------
-echo   雙擊桌面上的「ECG Analyzer V5」捷徑即可啟動
-echo   或雙擊「啟動 ECG Analyzer V5.bat」
+echo   雙擊桌面上的「ECG Analyzer V6」捷徑即可啟動
+echo   或雙擊「啟動 ECG Analyzer V6.bat」
 echo   也可將 .abf / .edf / .acq 檔案拖放到該檔案上直接開啟
 echo ================================================
 echo.
 
-set /p RUNNOW=是否立即開啟 ECG Analyzer V5？(y/n)
+set /p RUNNOW=是否立即開啟 ECG Analyzer V6？(y/n)
 if /i "%RUNNOW%"=="y" (
     start "" "%LAUNCHER%"
     echo 已啟動！

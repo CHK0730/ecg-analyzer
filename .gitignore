@@ -53,6 +53,7 @@ venv/
 # ── 舊版 App 與 App 內的程式副本（原始碼已在 ecg_app.py）────
 ECG Analyzer V4.app/
 ECG Analyzer.app/Contents/Resources/ecg_app.py
+ECG Analyzer V6.app/Contents/Resources/ecg_app.py
 
 # ── 系統與編輯器產生的雜檔 ───────────────────────────────
 .DS_Store

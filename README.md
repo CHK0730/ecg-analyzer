@@ -1,20 +1,40 @@
-# ECG Analyzer V5 (+SKNA)
+# ECG Analyzer V6 (+SKNA)
 ### .abf / .edf / .acq 心電圖與皮膚交感神經活性 (SKNA) 分析工具（支援 macOS 與 Windows）
+
+---
+
+## 🎨 V6 介面設計（Apple Human Interface Guidelines）
+
+V6 的功能與 V5 相同，介面全面改成 macOS／iOS 原生風格：
+
+- **字體**：系統字型（San Francisco，中文自動用蘋方；Windows 用微軟正黑體），標題字距收緊，留白加大。
+- **淺色／深色**：自動跟隨系統外觀（淺色 `#F5F5F7` 底＋`#FFFFFF` 卡片；深色 `#000000` 底＋`#1C1C1E` 卡片）。
+  在系統切換外觀後，重新開啟程式即可套用。也可用環境變數 `ECG_THEME=light` 或 `dark` 強制指定。
+- **強調色**：互動元件只用 `#007AFF`；紅／綠／橘／紫僅用於波形與狀態標示。
+- **卡片**：16–24 px 大圓角、1 px 細邊，搭配柔和擴散的環境光陰影。
+- **毛玻璃**：工具列、狀態列、右側浮動標頭、選單、下拉清單、說明框皆為半透明＋背景模糊。
+- **元件**：膠囊按鈕、iOS 分段控制器（ECG／SKNA 切換、Notch 頻率、點位起點／終點）、iOS 開關、線條圖示。
+- **動態**：按鈕按下縮至 95% 並以彈簧回彈；對話框淡入＋彈入；分段控制器滑塊以彈簧滑動。
+
+### 新增 SKNA 軌道
+SKNA 頁預設三個軌道（軌道 1 ECG、軌道 2／3 兩組 SKNA 帶通）。在「SKNA 設定 → 新增 SKNA 軌道」可再加入軌道 4～6（軌道總數上限 6 個），
+各自選擇來源通道與帶通，顯示在軌道 3 下方，也可在該軌標題列直接修改。區間分析表、Artifact 判讀、側邊欄清單與匯出的 Excel
+（SKNA Intervals、總表、Settings）都會包含所有軌道的 BPF 與 Nerveact 相容指標。新增的軌道一律使用傳統帶通（BPF）。
 
 ---
 
 ## 📦 資料夾內容
 
 ```
-ECG Analyzer V5 (+SKNA)/
+ECG Analyzer V6 (+SKNA)/
 ├── ecg_app.py                         ← 主程式
-├── ECG Analyzer.app                   ← macOS：雙擊啟動（可拖到「應用程式」與 Dock）
-├── 更新 ECG Analyzer App.command       ← macOS：修改 ecg_app.py 後，雙擊更新 App
+├── ECG Analyzer V6.app                   ← macOS：雙擊啟動（可拖到「應用程式」與 Dock）
+├── 更新 ECG Analyzer V6 App.command    ← macOS：修改 ecg_app.py 後，雙擊更新 App
 ├── requirements.txt                   ← 套件需求清單
 ├── install.command                    ← macOS：第一次使用，雙擊安裝
-├── 啟動 ECG Analyzer V5.command        ← macOS：之後啟動用
+├── 啟動 ECG Analyzer V6.command        ← macOS：之後啟動用
 ├── install.bat                        ← Windows：第一次使用，雙擊安裝
-├── 啟動 ECG Analyzer V5.bat            ← Windows：之後啟動用
+├── 啟動 ECG Analyzer V6.bat            ← Windows：之後啟動用
 ├── SKNA raw data/                     ← 範例資料
 └── README.md                          ← 本說明文件
 ```
@@ -26,14 +46,14 @@ ECG Analyzer V5 (+SKNA)/
 ### macOS
 1. **雙擊 `install.command`**
 2. 若出現「無法開啟，因為無法驗證開發者」：按住 **Control** 再點擊 → 選「開啟」→ 再按「開啟」
-3. 之後直接雙擊 **`ECG Analyzer.app`**（建議拖到「應用程式」資料夾，並在 Dock 上按右鍵 →「選項」→「保留在 Dock 中」），或把檔案拖放到 App 圖示上
+3. 之後直接雙擊 **`ECG Analyzer V6.app`**（建議拖到「應用程式」資料夾，並在 Dock 上按右鍵 →「選項」→「保留在 Dock 中」），或把檔案拖放到 App 圖示上
 4. 修改 `ecg_app.py` 後，雙擊 **`更新 ECG Analyzer App.command`** 讓 App 使用最新程式
-5. 備用方式：雙擊 **`啟動 ECG Analyzer V5.command`**
+5. 備用方式：雙擊 **`啟動 ECG Analyzer V6.command`**
 
 ### Windows
 1. 先安裝 **[Python 3.10 以上版本](https://www.python.org/downloads/)**（務必勾選 **「Add python.exe to PATH」**）
 2. **雙擊 `install.bat`**（SmartScreen 提示 → 「其他資訊」→「仍要執行」）
-3. 之後雙擊桌面捷徑或 **`啟動 ECG Analyzer V5.bat`**
+3. 之後雙擊桌面捷徑或 **`啟動 ECG Analyzer V6.bat`**
 
 > 手動安裝：`pip install -r requirements.txt` 然後 `python ecg_app.py`
 
@@ -395,4 +415,4 @@ A：macOS：`python3 -m pip install -r requirements.txt`；Windows：`py -m pip 
 
 ---
 
-*ECG Analyzer V5 (+SKNA) — 研究用途，不作為臨床診斷依據*
+*ECG Analyzer V6 (+SKNA) — 研究用途，不作為臨床診斷依據*

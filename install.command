@@ -7,7 +7,7 @@ osascript -e 'tell application "Terminal" to activate' 2>/dev/null
 
 echo ""
 echo "╔══════════════════════════════════════════╗"
-echo "║        ECG Analyzer V5 安裝程式             ║"
+echo "║        ECG Analyzer V6 安裝程式             ║"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 
@@ -58,16 +58,16 @@ fi
 
 # ── 更新 Mac App ────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_PATH="$SCRIPT_DIR/ECG Analyzer.app"
+APP_PATH="$SCRIPT_DIR/ECG Analyzer V6.app"
 
 if [ -d "$APP_PATH" ]; then
-    echo "🔨 更新 ECG Analyzer.app ..."
+    echo "🔨 更新 ECG Analyzer V6.app ..."
     cp "$SCRIPT_DIR/ecg_app.py" "$APP_PATH/Contents/Resources/ecg_app.py"
     chmod 755 "$APP_PATH/Contents/MacOS/launcher"
     xattr -dr com.apple.quarantine "$APP_PATH" 2>/dev/null
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_PATH" 2>/dev/null || true
 else
-    echo "⚠️  找不到 ECG Analyzer.app，可改用「啟動 ECG Analyzer V5.command」開啟"
+    echo "⚠️  找不到 ECG Analyzer V6.app，可改用「啟動 ECG Analyzer V6.command」開啟"
 fi
 
 if "$PYTHON" -m py_compile "$SCRIPT_DIR/ecg_app.py" 2>/dev/null; then
@@ -80,12 +80,12 @@ echo ""
 echo "╔══════════════════════════════════════════╗"
 echo "║           ✅ 安裝完成！                  ║"
 echo "╠══════════════════════════════════════════╣"
-echo "║  雙擊「ECG Analyzer.app」即可啟動 V5     ║"
+echo "║  雙擊「ECG Analyzer V6.app」即可啟動 V6     ║"
 echo "║  或將 .abf / .edf 檔案拖放到 App 圖示上  ║"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 
-read -p "是否立即開啟 ECG Analyzer V5？(y/n) " yn
+read -p "是否立即開啟 ECG Analyzer V6？(y/n) " yn
 if [[ "$yn" == "y" || "$yn" == "Y" ]]; then
     open "$APP_PATH"
     echo "已啟動！"

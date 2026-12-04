@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 """
-ECG Analyzer V5 — Main Application
+ECG Analyzer V6 — Main Application
 ====================================
 Mac App 主程式，使用 PyQt6 + pyqtgraph 建立原生視窗介面
 功能：
@@ -73,25 +73,26 @@ from PyQt6.QtWidgets import (
     QProgressBar, QSlider, QSpinBox, QDoubleSpinBox,
     QRadioButton, QButtonGroup, QTableWidget, QTableWidgetItem,
     QHeaderView, QAbstractItemView, QGridLayout, QProgressDialog,
-    QMenu, QStyle, QStyleOptionGroupBox, QAbstractSpinBox,
+    QMenu, QStyle, QStyleOptionGroupBox, QAbstractSpinBox, QToolButton,
+    QStyledItemDelegate,
 )
 from PyQt6.QtCore import (
     Qt, QThread, pyqtSignal, QTimer, QSize, QRect, QRectF, QPoint, QPointF,
-    QSettings, QEvent,
+    QSettings, QEvent, QObject, QEasingCurve,
 )
 from PyQt6.QtGui import (
     QAction, QIcon, QFont, QFontMetrics, QColor, QPalette, QDragEnterEvent,
     QDropEvent, QKeySequence, QPixmap, QPainter, QLinearGradient,
-    QShortcut,
+    QShortcut, QPen, QPainterPath, QImage,
 )
 
 import pyqtgraph as pg
 from pyqtgraph import PlotWidget, InfiniteLine, LinearRegionItem
 
 # ── pyqtgraph 全局設定 ────────────────────────────────────────────────────────
-pg.setConfigOptions(antialias=True, background='#0d1117', foreground='#e6edf3')
+pg.setConfigOptions(antialias=True)
 
-APP_VERSION = 'V5 (+SKNA)'
+APP_VERSION = 'V6 (+SKNA)'
 
 
 def build_stamp() -> str:
@@ -107,41 +108,139 @@ def build_stamp() -> str:
         return '—'
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 介面字型
+# 介面設計系統（V6：Apple Human Interface Guidelines 風格）
 # ══════════════════════════════════════════════════════════════════════════════
-# macOS：等寬的 SF Mono／Menlo，中文由系統的蘋方補上。
-# Windows：沒有 SF Mono 與蘋方，原本英文用 Consolas、中文交給系統隨意替代，
-# 字形很不一致；改成整個介面用微軟正黑體（本身含英數字），中英文一致。
-# Qt 的樣式表不會依清單逐字改用第二個字型補中文，所以 Windows 直接把
-# 正黑體放第一位，而不是「Consolas + 正黑體」。
+# 這一段集中管理整個介面的外觀：字型、淺色／深色配色、全域樣式表、
+# 彈簧動畫、膠囊按鈕、分段控制器、線條圖示、卡片陰影與毛玻璃。
+# 其他地方只要引用 C[...] 色票與這裡提供的元件，外觀就會一致。
+import math
+
 _IS_WIN = sys.platform.startswith('win')
+_IS_MAC = sys.platform == 'darwin'
+
+# 設定儲存名稱沿用舊名，升級後仍保留原本記住的資料夾等偏好設定
+_SETTINGS_ORG, _SETTINGS_APP = 'ECGAnalyzer', 'ECG Analyzer V4'
+
+# ── 字型 ─────────────────────────────────────────────────────────────────────
+# macOS：系統字型（San Francisco，等同網頁的 -apple-system /
+# BlinkMacSystemFont），中文由系統自動以蘋方補字。
+# Windows：沒有 SF 與蘋方，用微軟正黑體（本身含英數字），中英文一致。
 if _IS_WIN:
     _UI_FONT_FAMILIES = ['Microsoft JhengHei UI', 'Microsoft JhengHei', 'Segoe UI']
+elif _IS_MAC:
+    _UI_FONT_FAMILIES = ['.AppleSystemUIFont', 'SF Pro Text', 'Helvetica Neue',
+                         'PingFang TC']
 else:
-    _UI_FONT_FAMILIES = ['SF Mono', 'Menlo', 'Consolas', 'Cascadia Mono', 'monospace']
-_FONT_CSS = ', '.join(f if f == 'monospace' else f"'{f}'" for f in _UI_FONT_FAMILIES)
+    _UI_FONT_FAMILIES = ['Inter', 'Noto Sans', 'Noto Sans CJK TC', 'sans-serif']
+_FONT_CSS = ', '.join(f if f in ('monospace', 'sans-serif') else f"'{f}'"
+                      for f in _UI_FONT_FAMILIES)
 
-# ══════════════════════════════════════════════════════════════════════════════
-# 顏色主題
-# ══════════════════════════════════════════════════════════════════════════════
-C = {
-    'bg':       '#0d1117',
-    'panel':    '#161b22',
-    'border':   '#30363d',
-    'text':     '#e6edf3',
-    'dim':      '#8b949e',
-    'accent':   '#58a6ff',
-    'green':    '#3fb950',
-    'yellow':   '#d29922',
-    'red':      '#f85149',
-    'orange':   '#ffa657',
-    'purple':   '#bc8cff',
-    'wave':     '#388bfd',
-    'wave_alt': '#56d364',
-    'ts_color': '#ffa657',
-    'meas_a':   '#ff7b72',
-    'meas_b':   '#79c0ff',
+
+# ── 淺色／深色 ───────────────────────────────────────────────────────────────
+def _theme_pref() -> str:
+    """'light'／'dark'／'auto'。環境變數 ECG_THEME 優先，其次是儲存的偏好。"""
+    v = os.environ.get('ECG_THEME', '').strip().lower()
+    if v in ('light', 'dark', 'auto'):
+        return v
+    try:
+        from PyQt6.QtCore import QSettings as _QS
+        v = str(_QS(_SETTINGS_ORG, _SETTINGS_APP).value('theme', 'auto')).lower()
+    except Exception:
+        v = 'auto'
+    return v if v in ('light', 'dark') else 'auto'
+
+
+def _system_is_dark() -> bool:
+    """作業系統目前是否為深色模式（在 QApplication 建立前就要知道）。"""
+    if _IS_MAC:
+        try:
+            r = subprocess.run(['defaults', 'read', '-g', 'AppleInterfaceStyle'],
+                               capture_output=True, text=True, timeout=2)
+            return 'dark' in (r.stdout or '').lower()
+        except Exception:
+            return False
+    if _IS_WIN:
+        try:
+            import winreg
+            k = winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize')
+            v, _ = winreg.QueryValueEx(k, 'AppsUseLightTheme')
+            return int(v) == 0
+        except Exception:
+            return False
+    return False
+
+
+_THEME = _theme_pref()
+DARK = (_THEME == 'dark') or (_THEME == 'auto' and _system_is_dark())
+
+# ── 色票 ─────────────────────────────────────────────────────────────────────
+# 互動強調色全站只用 #007AFF。紅／綠／橘／紫只用在資料與狀態語意上
+# （波形、警示、Artifact），不拿來當按鈕顏色。
+_LIGHT = {
+    'bg':        '#F5F5F7',   # 視窗底色
+    'panel':     '#FFFFFF',   # 卡片
+    'card':      '#FFFFFF',
+    'border':    '#E5E5EA',   # 1px 極細邊框
+    'hair':      '#E8E8ED',
+    'text':      '#1D1D1F',
+    'dim':       '#86868B',
+    'tertiary':  '#AEAEB2',
+    'fill':      '#EEEEF0',   # 次要按鈕／輸入框底色
+    'fill2':     '#E5E5EA',
+    'fill3':     '#D9D9DE',
+    'thumb':     '#FFFFFF',   # 分段控制器的滑塊
+    'accent':    '#007AFF',
+    'accent_hi': '#1A88FF',
+    'accent_lo': '#0062CC',
+    'on_accent': '#FFFFFF',
+    'green':     '#248A3D',
+    'yellow':    '#B86E00',
+    'red':       '#FF3B30',
+    'orange':    '#E67E00',
+    'purple':    '#AF52DE',
+    'wave':      '#1D1D1F',
+    'wave_alt':  '#28A745',
+    'ts_color':  '#FF9500',
+    'meas_a':    '#FF3B30',
+    'meas_b':    '#007AFF',
+    'plot_fg':   '#6E6E73',
+    'glass':     'rgba(255, 255, 255, 0.72)',
+    'glass_hi':  'rgba(255, 255, 255, 0.86)',
 }
+_DARK = {
+    'bg':        '#000000',
+    'panel':     '#1C1C1E',
+    'card':      '#1C1C1E',
+    'border':    '#38383A',
+    'hair':      '#2C2C2E',
+    'text':      '#F5F5F7',
+    'dim':       '#98989D',
+    'tertiary':  '#636366',
+    'fill':      '#2C2C2E',
+    'fill2':     '#3A3A3C',
+    'fill3':     '#48484A',
+    'thumb':     '#636366',
+    'accent':    '#007AFF',
+    'accent_hi': '#1A88FF',
+    'accent_lo': '#0062CC',
+    'on_accent': '#FFFFFF',
+    'green':     '#30D158',
+    'yellow':    '#FFD60A',
+    'red':       '#FF453A',
+    'orange':    '#FF9F0A',
+    'purple':    '#BF5AF2',
+    'wave':      '#E5E5EA',
+    'wave_alt':  '#30D158',
+    'ts_color':  '#FF9F0A',
+    'meas_a':    '#FF453A',
+    'meas_b':    '#007AFF',
+    'plot_fg':   '#98989D',
+    'glass':     'rgba(28, 28, 30, 0.72)',
+    'glass_hi':  'rgba(44, 44, 46, 0.86)',
+}
+C = dict(_DARK if DARK else _LIGHT)
 
 
 def _boost_color(hex_color: str, sat: float = 1.15, val: float = 1.04) -> str:
@@ -156,173 +255,1441 @@ def _boost_color(hex_color: str, sat: float = 1.15, val: float = 1.04) -> str:
 
 if _IS_WIN:
     # Windows 一般螢幕沒有 macOS 的廣色域與色彩管理，同樣的色碼看起來比較灰；
-    # 強調色、波形與標記色提高飽和度。框線與灰階文字維持不變。
-    for _k in list(C):
-        if _k not in ('bg', 'panel', 'border', 'text', 'dim'):
-            C[_k] = _boost_color(C[_k])
-    # 背景與面板再深一點（Windows 螢幕的黑位通常比 Mac 浮，原本的深灰藍
-    # 看起來偏灰）；兩者保持原本的明暗差，面板仍分得出層次
-    C['bg'] = '#010203'
-    C['panel'] = '#090b0e'
+    # 只提高「資料」顏色（波形與標記）的飽和度，介面色與強調色維持 Apple 色票。
+    for _k in ('green', 'yellow', 'red', 'orange', 'purple', 'wave_alt',
+               'ts_color', 'meas_a'):
+        C[_k] = _boost_color(C[_k])
 
-# 波形圖背景跟著介面背景（Windows 會被上面改深）
-pg.setConfigOptions(background=C['bg'])
 
-STYLESHEET = f"""
-QMainWindow, QWidget {{
-    background-color: {C['bg']};
+def qcolor(key_or_css: str, alpha: float | None = None) -> QColor:
+    """色票名稱或 #hex／rgba() 字串 → QColor。"""
+    s = C.get(key_or_css, key_or_css)
+    if s.startswith('rgba'):
+        nums = [float(x) for x in s[s.index('(') + 1:s.index(')')].split(',')]
+        col = QColor(int(nums[0]), int(nums[1]), int(nums[2]))
+        col.setAlphaF(nums[3])
+    else:
+        col = QColor(s)
+    if alpha is not None:
+        col.setAlphaF(float(alpha))
+    return col
+
+
+# 波形圖：卡片底色、灰色座標軸
+pg.setConfigOptions(background=C['card'], foreground=C['plot_fg'])
+
+# 圓角 token（px）
+R_CARD = 16          # 一般卡片（群組框）
+R_CARD_LG = 20       # 大卡片（波形區、起始畫面）
+R_CTRL = 10          # 輸入框、下拉選單
+R_PILL = 15          # 膠囊按鈕（高度 30）
+
+
+# ── 樣式表用的向量素材（開關、單選、箭頭）────────────────────────────────────
+def _ui_asset_dir() -> str:
+    d = os.path.join(tempfile.gettempdir(),
+                     f'ecg_analyzer_ui_v6_{"dark" if DARK else "light"}')
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _write_ui_assets() -> dict:
+    """把開關、單選圓點、箭頭寫成 SVG 檔給樣式表用（樣式表只能引用檔案）。"""
+    d = _ui_asset_dir()
+    acc, fill2, white = C['accent'], C['fill3'], '#FFFFFF'
+    knob_sh = 'rgba(0,0,0,0.18)'
+    dis = C['fill2']
+    dim = C['dim']
+    svgs = {
+        # iOS 開關：34×20，膠囊軌道＋白色圓鈕
+        'switch_off': f'<svg xmlns="http://www.w3.org/2000/svg" width="34" height="20" viewBox="0 0 34 20">'
+                      f'<rect x="0" y="0" width="34" height="20" rx="10" fill="{fill2}"/>'
+                      f'<circle cx="10" cy="10.6" r="8.4" fill="{knob_sh}"/>'
+                      f'<circle cx="10" cy="10" r="8.2" fill="{white}"/></svg>',
+        'switch_on':  f'<svg xmlns="http://www.w3.org/2000/svg" width="34" height="20" viewBox="0 0 34 20">'
+                      f'<rect x="0" y="0" width="34" height="20" rx="10" fill="{acc}"/>'
+                      f'<circle cx="24" cy="10.6" r="8.4" fill="{knob_sh}"/>'
+                      f'<circle cx="24" cy="10" r="8.2" fill="{white}"/></svg>',
+        'switch_off_dis': f'<svg xmlns="http://www.w3.org/2000/svg" width="34" height="20" viewBox="0 0 34 20">'
+                          f'<rect x="0" y="0" width="34" height="20" rx="10" fill="{dis}"/>'
+                          f'<circle cx="10" cy="10" r="8.2" fill="{white}" fill-opacity="0.6"/></svg>',
+        'switch_on_dis':  f'<svg xmlns="http://www.w3.org/2000/svg" width="34" height="20" viewBox="0 0 34 20">'
+                          f'<rect x="0" y="0" width="34" height="20" rx="10" fill="{acc}" fill-opacity="0.4"/>'
+                          f'<circle cx="24" cy="10" r="8.2" fill="{white}" fill-opacity="0.8"/></svg>',
+        'radio_off':  f'<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">'
+                      f'<circle cx="9" cy="9" r="8" fill="none" stroke="{C["fill3"]}" stroke-width="1.5"/></svg>',
+        'radio_on':   f'<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">'
+                      f'<circle cx="9" cy="9" r="8.5" fill="{acc}"/>'
+                      f'<circle cx="9" cy="9" r="3.4" fill="{white}"/></svg>',
+        'radio_dis':  f'<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">'
+                      f'<circle cx="9" cy="9" r="8" fill="none" stroke="{dis}" stroke-width="1.5"/></svg>',
+        'chev_down':  f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
+                      f'<path d="M2.5 4.5 L6 8 L9.5 4.5" fill="none" stroke="{dim}" stroke-width="1.6" '
+                      f'stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        'chev_up':    f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
+                      f'<path d="M2.5 7.5 L6 4 L9.5 7.5" fill="none" stroke="{dim}" stroke-width="1.6" '
+                      f'stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        'check':      f'<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14">'
+                      f'<path d="M3 7.4 L5.8 10.2 L11 4" fill="none" stroke="{acc}" stroke-width="1.8" '
+                      f'stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    }
+    paths = {}
+    for k, s in svgs.items():
+        p = os.path.join(d, k + '.svg')
+        try:
+            with open(p, 'w', encoding='utf-8') as f:
+                f.write(s)
+        except Exception:
+            pass
+        paths[k] = p.replace('\\', '/')
+    return paths
+
+
+def build_stylesheet(group_margin: int = 24) -> str:
+    """全域樣式表。group_margin＝群組框標題要留的高度（依實際字形量出來）。"""
+    a = _write_ui_assets()
+    font_rule = f'font-family: {_FONT_CSS};' if not _IS_MAC else ''
+    return f"""
+QWidget {{
     color: {C['text']};
-    font-family: {_FONT_CSS};
+    {font_rule}
+    font-size: 13px;
+}}
+QMainWindow, QDialog, QMessageBox {{
+    background-color: {C['bg']};
+}}
+QLabel {{ color: {C['text']}; background: transparent; }}
+QLabel#label_dim {{ color: {C['dim']}; font-size: 12px; }}
+QLabel#label_value {{ color: {C['text']}; font-size: 13px; font-weight: 600; }}
+QToolTip {{
+    background: {C['glass_hi']};
+    color: {C['text']};
+    border: 1px solid {C['hair']};
+    border-radius: 8px;
+    padding: 6px 10px;
     font-size: 12px;
 }}
+
+/* ── 工具列：半透明導航列＋1px 細邊 ── */
 QToolBar {{
-    background: {C['panel']};
-    border-bottom: 1px solid {C['border']};
+    background: {C['glass']};
+    border: none;
+    border-bottom: 1px solid {C['hair']};
+    padding: 7px 12px;
     spacing: 4px;
-    padding: 4px 8px;
+}}
+QToolBar::separator {{
+    background: {C['hair']};
+    width: 1px;
+    margin: 7px 8px;
 }}
 QToolBar QToolButton {{
-    background: {C['panel']};
-    color: {C['accent']};
-    border: 1px solid {C['border']};
-    border-radius: 5px;
-    padding: 5px 10px;
-    font-size: 12px;
-}}
-QToolBar QToolButton:hover {{
-    background: {C['border']};
+    background: transparent;
     color: {C['text']};
+    border: none;
+    border-radius: {R_PILL}px;
+    padding: 5px 12px;
+    font-size: 13px;
 }}
-QToolBar QToolButton:pressed {{
-    background: {C['accent']};
-    color: {C['bg']};
-}}
+QToolBar QToolButton:hover {{ background: {C['fill']}; }}
+QToolBar QToolButton:pressed {{ background: {C['fill2']}; }}
 QToolBar QToolButton:checked {{
-    background: {C['yellow']};
-    color: {C['bg']};
-    border-color: {C['yellow']};
-    font-weight: bold;
+    background: {C['accent']};
+    color: {C['on_accent']};
+    font-weight: 600;
 }}
-QToolBar QToolButton:checked:hover {{
-    background: #e6b030;
-    color: {C['bg']};
-}}
+QToolBar QToolButton:checked:hover {{ background: {C['accent_hi']}; }}
+QToolBar QToolButton:disabled {{ color: {C['tertiary']}; }}
+QToolBar QLabel {{ color: {C['dim']}; font-size: 12px; padding: 0 4px; }}
+
+/* ── 膠囊按鈕 ── */
 QPushButton {{
-    background: {C['panel']};
+    background: {C['fill']};
     color: {C['accent']};
-    border: 1px solid {C['border']};
-    border-radius: 6px;
-    padding: 6px 14px;
-    font-size: 12px;
+    border: none;
+    border-radius: {R_PILL}px;
+    padding: 6px 16px;
+    min-height: 18px;
+    font-size: 13px;
+    font-weight: 500;
 }}
-QPushButton:hover {{ background: {C['border']}; color: {C['text']}; }}
-QPushButton:pressed {{ background: {C['accent']}; color: {C['bg']}; }}
-QPushButton#btn_danger {{
-    color: {C['red']};
-    border-color: {C['red']};
+QPushButton:hover {{ background: {C['fill2']}; }}
+QPushButton:pressed {{ background: {C['fill3']}; }}
+QPushButton:checked {{ background: {C['accent']}; color: {C['on_accent']}; }}
+QPushButton:disabled {{ color: {C['tertiary']}; background: {C['fill']}; }}
+QPushButton:default, QPushButton#btn_primary, QPushButton#btn_success {{
+    background: {C['accent']};
+    color: {C['on_accent']};
+    font-weight: 600;
 }}
-QPushButton#btn_success {{
-    color: {C['green']};
-    border-color: {C['green']};
+QPushButton:default:hover, QPushButton#btn_primary:hover,
+QPushButton#btn_success:hover {{ background: {C['accent_hi']}; }}
+QPushButton:default:pressed, QPushButton#btn_primary:pressed,
+QPushButton#btn_success:pressed {{ background: {C['accent_lo']}; }}
+QPushButton#btn_primary:disabled, QPushButton#btn_success:disabled {{
+    background: {C['fill']}; color: {C['tertiary']};
 }}
-QGroupBox {{
-    border: 1px solid {C['border']};
-    border-radius: 8px;
-    margin-top: 10px;
-    padding-top: 10px;
-    font-weight: bold;
-    color: {C['dim']};
+QPushButton#btn_danger {{ color: {C['red']}; }}
+QPushButton#btn_danger:disabled {{ color: {C['tertiary']}; }}
+QPushButton#mini {{
+    padding: 0px 8px;
+    min-height: 20px;
+    max-height: 20px;
+    border-radius: 10px;
     font-size: 11px;
+}}
+QPushButton#hero {{
+    background: {C['accent']};
+    color: {C['on_accent']};
+    font-size: 15px;
+    font-weight: 600;
+    border-radius: 22px;
+    padding: 0px 28px;
+    min-height: 44px;
+    max-height: 44px;
+}}
+QPushButton#hero:hover {{ background: {C['accent_hi']}; }}
+QPushButton#hero:pressed {{ background: {C['accent_lo']}; }}
+QPushButton#hero:disabled {{ background: {C['fill2']}; color: {C['tertiary']}; }}
+
+/* ── 卡片（群組框）：大圓角、白底、1px 細邊；陰影由 CardShadows 繪製 ── */
+QGroupBox {{
+    background: {C['card']};
+    border: 1px solid {C['hair']};
+    border-radius: {R_CARD}px;
+    margin-top: {group_margin}px;
+    padding: 12px 14px 12px 14px;
+    color: {C['dim']};
+    font-size: 12px;
+    font-weight: 600;
 }}
 QGroupBox::title {{
     subcontrol-origin: margin;
-    left: 10px;
-    top: -2px;
-}}
-QListWidget {{
-    background: {C['panel']};
-    border: 1px solid {C['border']};
-    border-radius: 6px;
-    color: {C['text']};
-    font-size: 11px;
-}}
-QListWidget::item:selected {{
-    background: {C['accent']};
-    color: {C['bg']};
-}}
-QListWidget::item:hover {{
-    background: {C['border']};
-}}
-QLabel {{
-    color: {C['text']};
-}}
-QLabel#label_dim {{
+    left: 12px;
+    top: 0px;
+    padding: 0px 3px;
     color: {C['dim']};
-    font-size: 11px;
+    background: transparent;
 }}
-QLabel#label_value {{
-    color: {C['accent']};
-    font-size: 13px;
-    font-weight: bold;
-}}
-QLineEdit, QTextEdit {{
-    background: {C['panel']};
-    border: 1px solid {C['border']};
-    border-radius: 5px;
+
+/* ── 輸入元件 ── */
+QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox {{
+    background: {C['fill']};
     color: {C['text']};
-    padding: 4px 8px;
-    font-size: 12px;
+    border: 1px solid transparent;
+    border-radius: {R_CTRL}px;
+    padding: 4px 10px;
+    min-height: 20px;
+    selection-background-color: {C['accent']};
+    selection-color: {C['on_accent']};
 }}
-QLineEdit:focus, QTextEdit:focus {{
-    border-color: {C['accent']};
+QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus,
+QAbstractSpinBox:focus, QComboBox:focus {{
+    border: 1px solid {C['accent']};
+    background: {C['card']};
 }}
-QStatusBar {{
-    background: {C['panel']};
-    color: {C['dim']};
-    border-top: 1px solid {C['border']};
-    font-size: 11px;
+QLineEdit:disabled, QAbstractSpinBox:disabled, QComboBox:disabled {{
+    color: {C['tertiary']};
 }}
-QSlider::groove:horizontal {{
-    height: 4px;
-    background: {C['border']};
-    border-radius: 2px;
+QComboBox {{ padding-right: 24px; }}
+QComboBox:hover {{ background: {C['fill2']}; }}
+QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 22px;
+    border: none;
+    background: transparent;
 }}
-QSlider::handle:horizontal {{
-    background: {C['accent']};
-    width: 14px;
-    height: 14px;
-    margin: -5px 0;
+QComboBox::down-arrow {{ image: url("{a['chev_down']}"); width: 11px; height: 11px; }}
+QComboBox QAbstractItemView {{
+    background: {C['glass_hi']};
+    color: {C['text']};
+    border: 1px solid {C['hair']};
+    border-radius: 12px;
+    padding: 5px;
+    outline: none;
+    selection-background-color: {C['accent']};
+    selection-color: {C['on_accent']};
+}}
+QComboBox QAbstractItemView::item {{
+    min-height: 24px;
+    padding: 2px 8px;
     border-radius: 7px;
 }}
-QSlider::sub-page:horizontal {{
-    background: {C['accent']};
-    border-radius: 2px;
+QComboBoxPrivateContainer {{ background: transparent; border: none; }}
+QAbstractSpinBox {{ padding-right: 20px; }}
+QAbstractSpinBox[buttonSymbols="2"] {{ padding-right: 10px; }}
+QAbstractSpinBox::up-button {{
+    subcontrol-origin: border; subcontrol-position: top right;
+    width: 18px; border: none; background: transparent; margin: 3px 3px 0 0;
 }}
-QComboBox {{
-    background: {C['panel']};
-    border: 1px solid {C['border']};
-    border-radius: 5px;
+QAbstractSpinBox::down-button {{
+    subcontrol-origin: border; subcontrol-position: bottom right;
+    width: 18px; border: none; background: transparent; margin: 0 3px 3px 0;
+}}
+QAbstractSpinBox::up-arrow {{ image: url("{a['chev_up']}"); width: 9px; height: 9px; }}
+QAbstractSpinBox::down-arrow {{ image: url("{a['chev_down']}"); width: 9px; height: 9px; }}
+QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover {{
+    background: {C['fill2']}; border-radius: 5px;
+}}
+QLineEdit[readOnly="true"] {{ color: {C['dim']}; }}
+
+/* ── iOS 開關／單選 ── */
+QCheckBox {{ spacing: 8px; background: transparent; }}
+QCheckBox::indicator {{ width: 34px; height: 20px; }}
+QCheckBox::indicator:unchecked {{ image: url("{a['switch_off']}"); }}
+QCheckBox::indicator:checked {{ image: url("{a['switch_on']}"); }}
+QCheckBox::indicator:unchecked:disabled {{ image: url("{a['switch_off_dis']}"); }}
+QCheckBox::indicator:checked:disabled {{ image: url("{a['switch_on_dis']}"); }}
+QCheckBox:disabled, QRadioButton:disabled {{ color: {C['tertiary']}; }}
+QRadioButton {{ spacing: 8px; background: transparent; }}
+QRadioButton::indicator {{ width: 18px; height: 18px; }}
+QRadioButton::indicator:unchecked {{ image: url("{a['radio_off']}"); }}
+QRadioButton::indicator:checked {{ image: url("{a['radio_on']}"); }}
+QRadioButton::indicator:disabled {{ image: url("{a['radio_dis']}"); }}
+
+/* ── 清單與表格 ── */
+QListWidget, QListView, QTreeView, QTableWidget, QTableView {{
+    background: {C['card']};
     color: {C['text']};
-    padding: 4px 8px;
-    min-width: 80px;
+    border: 1px solid {C['hair']};
+    border-radius: 12px;
+    padding: 4px;
+    outline: none;
+    font-size: 12px;
+    selection-background-color: {C['accent']};
+    selection-color: {C['on_accent']};
 }}
-QComboBox::drop-down {{ border: none; }}
-QScrollBar:vertical {{
-    background: {C['panel']};
-    width: 8px;
+QListWidget::item, QListView::item {{
+    padding: 5px 8px;
+    border-radius: 8px;
+    margin: 1px 0px;
 }}
+QListWidget::item:hover, QListView::item:hover {{ background: {C['fill']}; }}
+QListWidget::item:selected, QListView::item:selected {{
+    background: {C['accent']};
+    color: {C['on_accent']};
+}}
+QTableWidget, QTableView {{ gridline-color: {C['hair']}; padding: 0px; }}
+QTableView::item {{ padding: 2px 6px; }}
+QTableView::item:selected {{ background: {C['accent']}; color: {C['on_accent']}; }}
+QHeaderView {{ background: transparent; border: none; }}
+QHeaderView::section {{
+    background: {C['card']};
+    color: {C['dim']};
+    border: none;
+    border-bottom: 1px solid {C['hair']};
+    border-right: 1px solid {C['hair']};
+    padding: 6px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QHeaderView::section:last {{ border-right: none; }}
+QTableCornerButton::section {{ background: {C['card']}; border: none; }}
+
+/* ── 選單（毛玻璃底由 Frost 繪製）── */
+QMenu {{
+    background: {C['glass_hi']};
+    color: {C['text']};
+    border: 1px solid {C['hair']};
+    border-radius: 12px;
+    padding: 6px;
+    font-size: 13px;
+}}
+QMenu::item {{
+    padding: 6px 22px 6px 12px;
+    border-radius: 7px;
+    background: transparent;
+}}
+QMenu::item:selected {{ background: {C['accent']}; color: {C['on_accent']}; }}
+QMenu::item:disabled {{ color: {C['tertiary']}; }}
+QMenu::separator {{ height: 1px; background: {C['hair']}; margin: 5px 8px; }}
+QMenu::indicator {{ width: 14px; height: 14px; left: 4px; }}
+QMenu::indicator:checked {{ image: url("{a['check']}"); }}
+
+/* ── 狀態列 ── */
+QStatusBar {{
+    background: {C['glass']};
+    color: {C['dim']};
+    border-top: 1px solid {C['hair']};
+    font-size: 12px;
+}}
+QStatusBar::item {{ border: none; }}
+QStatusBar QLabel {{ color: {C['dim']}; padding: 2px 6px; }}
+
+/* ── 捲軸：細、圓、半透明 ── */
+QScrollArea {{ background: transparent; border: none; }}
+QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px 1px; }}
+QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 1px 2px; }}
 QScrollBar::handle:vertical {{
-    background: {C['border']};
-    border-radius: 4px;
-    min-height: 20px;
+    background: {C['fill3']}; border-radius: 3px; min-height: 28px; margin: 0 2px;
 }}
-QSplitter::handle {{
-    background: {C['border']};
+QScrollBar::handle:horizontal {{
+    background: {C['fill3']}; border-radius: 3px; min-width: 28px; margin: 2px 0;
 }}
-QFrame#divider {{
-    color: {C['border']};
+QScrollBar::handle:hover {{ background: {C['tertiary']}; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0px; height: 0px; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
+
+/* ── iOS 滑桿 ── */
+QSlider {{ background: transparent; min-height: 24px; }}
+QSlider::groove:horizontal {{
+    height: 4px; background: {C['fill2']}; border-radius: 2px;
+}}
+QSlider::sub-page:horizontal {{ background: {C['accent']}; border-radius: 2px; }}
+QSlider::handle:horizontal {{
+    background: #FFFFFF;
+    border: 1px solid {C['fill3']};
+    width: 20px; height: 20px;
+    margin: -9px 0;
+    border-radius: 10px;
+}}
+QSlider::handle:horizontal:hover {{ border-color: {C['tertiary']}; }}
+
+/* ── 進度條 ── */
+QProgressBar {{
+    background: {C['fill2']};
+    border: none;
+    border-radius: 6px;
+    min-height: 12px;
+    max-height: 12px;
+    text-align: center;
+    color: {C['dim']};
+    font-size: 10px;
+}}
+QProgressBar::chunk {{ background: {C['accent']}; border-radius: 6px; }}
+
+QSplitter::handle {{ background: transparent; }}
+QFrame#divider {{ color: {C['hair']}; }}
+QFrame[frameShape="4"], QFrame[frameShape="5"] {{
+    color: {C['hair']}; background: {C['hair']}; border: none; max-height: 1px;
 }}
 """
+
+
+STYLESHEET = ''     # 實際內容在 main() 建好 QApplication、量完字形後才產生
+
+
+def apply_app_palette(app):
+    """調色盤：讓不經過樣式表的部分（pyqtgraph 外框、原生對話框）配色一致。"""
+    pal = QPalette()
+    roles = QPalette.ColorRole
+    pal.setColor(roles.Window, qcolor('bg'))
+    pal.setColor(roles.WindowText, qcolor('text'))
+    pal.setColor(roles.Base, qcolor('card'))
+    pal.setColor(roles.AlternateBase, qcolor('fill'))
+    pal.setColor(roles.Text, qcolor('text'))
+    pal.setColor(roles.Button, qcolor('fill'))
+    pal.setColor(roles.ButtonText, qcolor('accent'))
+    pal.setColor(roles.Highlight, qcolor('accent'))
+    pal.setColor(roles.HighlightedText, QColor('#FFFFFF'))
+    pal.setColor(roles.ToolTipBase, qcolor('card'))
+    pal.setColor(roles.ToolTipText, qcolor('text'))
+    pal.setColor(roles.PlaceholderText, qcolor('tertiary'))
+    pal.setColor(roles.Link, qcolor('accent'))
+    pal.setColor(roles.Mid, qcolor('hair'))
+    pal.setColor(roles.Dark, qcolor('border'))
+    pal.setColor(roles.Light, qcolor('card'))
+    for r in (roles.WindowText, roles.Text, roles.ButtonText):
+        pal.setColor(QPalette.ColorGroup.Disabled, r, qcolor('tertiary'))
+    app.setPalette(pal)
+
+
+def tight_font(base: QFont, px: int, weight=QFont.Weight.DemiBold,
+               tracking: float = -0.4) -> QFont:
+    """標題字：字重加粗、字距微調緊湊（tracking-tight）。"""
+    f = QFont(base)
+    f.setPixelSize(int(px))
+    f.setWeight(weight)
+    f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(tracking))
+    return f
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 彈簧動畫（Spring physics）
+# ══════════════════════════════════════════════════════════════════════════════
+# 阻尼彈簧：x(t) = 1 − e^(−ζωt)·(cos ω_d t + ζω/ω_d · sin ω_d t)
+# ζ（阻尼比）越小越彈；ω 決定在動畫時間內收斂得多快。
+# PyQt 對自訂緩動函式的數量有上限，所以只建立固定幾條、全程共用。
+def _spring_fn(zeta: float, omega: float):
+    wd = omega * math.sqrt(max(1e-6, 1.0 - zeta * zeta))
+
+    def f(t: float) -> float:
+        if t <= 0.0:
+            return 0.0
+        if t >= 1.0:
+            return 1.0
+        e = math.exp(-zeta * omega * t)
+        return 1.0 - e * (math.cos(wd * t) + (zeta * omega / wd) * math.sin(wd * t))
+    return f
+
+
+_SPRING_CURVES: dict = {}
+
+
+def spring_curve(kind: str = 'bouncy'):
+    """'bouncy'：輕微回彈（約 8% 過衝）；'smooth'：幾乎不回彈的柔和收尾。"""
+    from PyQt6.QtCore import QEasingCurve
+    c = _SPRING_CURVES.get(kind)
+    if c is None:
+        zeta, omega = {'bouncy': (0.62, 10.0), 'smooth': (0.86, 9.0),
+                       'snappy': (0.72, 12.0)}.get(kind, (0.62, 10.0))
+        c = QEasingCurve(QEasingCurve.Type.Linear)
+        fn = _spring_fn(zeta, omega)
+        c.setCustomType(fn)
+        _SPRING_CURVES[kind] = c
+        _SPRING_CURVES[kind + '_fn'] = fn      # 保留參考，避免被回收
+    return QEasingCurve(c)
+
+
+def _alive(obj) -> bool:
+    try:
+        from PyQt6 import sip
+        return obj is not None and not sip.isdeleted(obj)
+    except Exception:
+        return obj is not None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 卡片陰影：極柔和、擴散範圍大的環境光陰影
+# ══════════════════════════════════════════════════════════════════════════════
+# 不用 QGraphicsDropShadowEffect：它會把整個子樹離屏重畫，放在波形與
+# 側邊欄這種一直更新的元件上會拖慢畫面。這裡改由父容器在自己的底色上
+# 預先畫好陰影（高斯模糊的圓角矩形，依尺寸快取），子元件照常繪製。
+_SHADOW_CACHE: dict = {}
+
+
+def _shadow_layers():
+    # (模糊 σ, 透明度, 往下位移) —— 一層大範圍環境光＋一層貼近的接觸陰影
+    if DARK:
+        return ((18.0, 0.55, 10), (2.0, 0.35, 1))
+    return ((18.0, 0.075, 12), (2.5, 0.035, 1))
+
+
+def _shadow_pixmap(w: int, h: int, radius: float):
+    """回傳 (QPixmap, 左上角相對卡片的偏移)。"""
+    key = (int(w), int(h), int(radius), DARK)
+    hit = _SHADOW_CACHE.get(key)
+    if hit is not None:
+        return hit
+    from scipy.ndimage import gaussian_filter
+    layers = _shadow_layers()
+    pad = int(max(s * 3 + abs(dy) for s, _a, dy in layers)) + 2
+    W, H = int(w) + 2 * pad, int(h) + 2 * pad
+    acc = np.zeros((H, W), dtype=np.float32)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    for sigma, alpha, dy in layers:
+        x0, y0 = pad, pad + dy
+        x1, y1 = x0 + w, y0 + h
+        r = float(radius)
+        # 圓角矩形遮罩（帶 1px 抗鋸齒）
+        cx = np.clip(xx + 0.5, x0 + r, x1 - r)
+        cy = np.clip(yy + 0.5, y0 + r, y1 - r)
+        d = np.sqrt((xx + 0.5 - cx) ** 2 + (yy + 0.5 - cy) ** 2) - r
+        inside = (xx + 0.5 >= x0) & (xx + 0.5 <= x1) & (yy + 0.5 >= y0) & (yy + 0.5 <= y1)
+        m = np.where(inside, np.clip(0.5 - d, 0.0, 1.0), 0.0).astype(np.float32)
+        acc += gaussian_filter(m, sigma) * alpha
+    a8 = np.clip(acc * 255.0, 0, 255).astype(np.uint8)
+    argb = np.zeros((H, W, 4), dtype=np.uint8)      # BGRA，黑色＋預乘透明度
+    argb[..., 3] = a8
+    img = QImage(argb.data, W, H, W * 4,
+                 QImage.Format.Format_ARGB32_Premultiplied).copy()
+    pm = QPixmap.fromImage(img)
+    res = (pm, -pad)
+    if len(_SHADOW_CACHE) > 160:
+        _SHADOW_CACHE.clear()
+    _SHADOW_CACHE[key] = res
+    return res
+
+
+def _card_rect_in(card, container) -> QRect | None:
+    """卡片的外框（群組框要扣掉上方標題列）換算到容器座標。"""
+    r = card.rect()
+    if isinstance(card, QGroupBox):
+        try:
+            opt = QStyleOptionGroupBox()
+            card.initStyleOption(opt)
+            fr = card.style().subControlRect(
+                QStyle.ComplexControl.CC_GroupBox, opt,
+                QStyle.SubControl.SC_GroupBoxFrame, card)
+            if fr.isValid() and fr.height() > 0:
+                r = fr
+        except Exception:
+            pass
+    tl = card.mapTo(container, r.topLeft())
+    return QRect(tl, r.size())
+
+
+class CardShadows(QObject):
+    """裝在容器上：先畫容器底色，再在每張卡片下方畫柔和陰影。
+
+    卡片＝容器裡（不跨越另一個容器）可見的 QGroupBox，或屬性 card=True 的元件。
+    """
+
+    def __init__(self, container, bg_key: str = 'bg'):
+        super().__init__(container)
+        self._c = container
+        self._bg = bg_key
+        container.setProperty('shadowHost', True)
+        container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        container.installEventFilter(self)
+
+    @staticmethod
+    def install(container, bg_key: str = 'bg'):
+        if container is None or container.property('shadowHost'):
+            return None
+        return CardShadows(container, bg_key)
+
+    def _cards(self):
+        out = []
+        for w in self._c.findChildren(QWidget):
+            if not w.isVisible():
+                continue
+            is_card = bool(w.property('card'))
+            if not is_card and not isinstance(w, QGroupBox):
+                continue
+            if w.property('noShadow'):
+                continue
+            # 不跨越另一個陰影容器、也不處理卡片裡的卡片
+            p = w.parentWidget()
+            ok = True
+            while p is not None and p is not self._c:
+                if p.property('shadowHost') or isinstance(p, QGroupBox) \
+                        or p.property('card'):
+                    ok = False
+                    break
+                p = p.parentWidget()
+            if ok and p is self._c:
+                out.append(w)
+        return out
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.Paint and obj is self._c:
+            p = QPainter(obj)
+            passthru = bool(obj.property('shadowPassPaint'))
+            try:
+                p.fillRect(ev.rect(), qcolor(self._bg))
+                for card in self._cards():
+                    r = _card_rect_in(card, obj)
+                    if r is None or r.width() < 8 or r.height() < 8:
+                        continue
+                    rad = card.property('cardRadius') or (
+                        R_CARD if isinstance(card, QGroupBox) else R_CARD_LG)
+                    pm, off = _shadow_pixmap(r.width(), r.height(), rad)
+                    tgt = QRect(r.x() + off, r.y() + off, pm.width(), pm.height())
+                    if not tgt.intersects(ev.rect()):
+                        continue
+                    p.drawPixmap(tgt.topLeft(), pm)
+            finally:
+                p.end()
+            # 容器自己的 paintEvent 若有額外內容要畫（例如拖放提示），讓它接著畫
+            return not passthru
+        return False
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 毛玻璃（backdrop blur）
+# ══════════════════════════════════════════════════════════════════════════════
+def _blur_pixmap(pm: QPixmap, radius: int = 18) -> QPixmap:
+    """便宜又平滑的模糊：先縮小再放大兩次（近似高斯）。"""
+    if pm.isNull() or pm.width() < 2 or pm.height() < 2:
+        return pm
+    img = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+    w, h = img.width(), img.height()
+    k = max(2, int(radius // 3))
+    tm = Qt.TransformationMode.SmoothTransformation
+    asp = Qt.AspectRatioMode.IgnoreAspectRatio
+    for _ in range(2):
+        small = img.scaled(max(1, w // k), max(1, h // k), asp, tm)
+        img = small.scaled(w, h, asp, tm)
+    out = QPixmap.fromImage(img)
+    out.setDevicePixelRatio(pm.devicePixelRatio())
+    return out
+
+
+def _grab_backdrop(source, global_rect: QRect) -> QPixmap | None:
+    """從來源視窗擷取 global_rect 底下的畫面並模糊。"""
+    if source is None or not _alive(source):
+        return None
+    try:
+        win = source.window()
+        tl = win.mapFromGlobal(global_rect.topLeft())
+        r = QRect(tl, global_rect.size()).intersected(win.rect())
+        if r.isEmpty():
+            return None
+        pm = win.grab(r)
+        full = QPixmap(global_rect.size() * pm.devicePixelRatio())
+        full.setDevicePixelRatio(pm.devicePixelRatio())
+        full.fill(qcolor('bg'))
+        pn = QPainter(full)
+        pn.drawPixmap(r.topLeft() - tl, pm)
+        pn.end()
+        return _blur_pixmap(full)
+    except Exception:
+        return None
+
+
+class Frost(QObject):
+    """彈出視窗（選單、說明框、下拉清單）的毛玻璃底：
+
+    顯示時擷取底下視窗的畫面、模糊後當底圖，樣式表的半透明底色疊在上面，
+    就是 backdrop-blur 的效果。"""
+
+    def __init__(self, popup, radius: int = 12, source=None):
+        super().__init__(popup)
+        self._w = popup
+        self._r = radius
+        self._src = source
+        self._bd = None
+        popup.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        popup.installEventFilter(self)
+
+    @staticmethod
+    def install(popup, radius: int = 12, source=None):
+        if popup.property('_frost'):
+            return
+        popup.setProperty('_frost', True)
+        Frost(popup, radius, source)
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t == QEvent.Type.Show:
+            src = self._src or obj.parentWidget() or QApplication.activeWindow()
+            if src is not None and src.window() is obj:
+                src = QApplication.activeWindow()
+            if src is not None and src.window() is not obj:
+                g = QRect(obj.mapToGlobal(QPoint(0, 0)), obj.size())
+                self._bd = _grab_backdrop(src, g)
+            else:
+                self._bd = None
+        elif t == QEvent.Type.Paint and self._bd is not None:
+            p = QPainter(obj)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(obj.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
+                                self._r, self._r)
+            p.setClipPath(path)
+            p.drawPixmap(0, 0, self._bd)
+            p.end()
+        return False
+
+
+class FrostedHeader(QWidget):
+    """浮在捲動區上方的毛玻璃標頭（iOS 導航列）：內容捲到它底下時會透出模糊。"""
+
+    def __init__(self, scroll, parent=None):
+        super().__init__(parent)
+        self._scroll = scroll
+        self._bd = None
+        self._busy = False
+        self._pending = False
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        scroll.verticalScrollBar().valueChanged.connect(self._schedule)
+        scroll.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.Paint and not self._busy:
+            self._schedule()
+        return False
+
+    def _schedule(self, *_):
+        if not self._pending:
+            self._pending = True
+            QTimer.singleShot(0, self._refresh)
+
+    def _refresh(self):
+        self._pending = False
+        if not _alive(self) or not self.isVisible():
+            return
+        sb = self._scroll.verticalScrollBar()
+        if sb.value() <= 0:
+            if self._bd is not None:
+                self._bd = None
+                self.update()
+            return
+        vp = self._scroll.viewport()
+        tl = vp.mapFromGlobal(self.mapToGlobal(QPoint(0, 0)))
+        r = QRect(tl, self.size()).intersected(vp.rect())
+        self._busy = True
+        try:
+            pm = vp.grab(r)
+        finally:
+            self._busy = False
+        self._bd = _blur_pixmap(pm, 24)
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), qcolor('bg'))
+        if self._bd is not None:
+            p.drawPixmap(0, 0, self._bd)
+            p.fillRect(self.rect(), qcolor('glass'))
+            p.fillRect(QRect(0, self.height() - 1, self.width(), 1), qcolor('hair'))
+        p.end()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 微交互：按下縮放回饋（active:scale-95）＋彈簧回彈、對話框彈出
+# ══════════════════════════════════════════════════════════════════════════════
+class MicroInteractions(QObject):
+    """裝在 QApplication 上的全域事件過濾器。
+
+    - 按鈕按下時縮到 95%，放開後用彈簧回彈到 100%（以擷取的畫面縮放繪製，
+      不改變元件幾何，所以點擊範圍不受影響）。
+    - 對話框出現時淡入＋由下往上彈入。
+    - 選單、下拉清單、說明框：毛玻璃底＋淡入。
+    """
+
+    SCALE = 0.95
+
+    def __init__(self, app):
+        super().__init__(app)
+        self._st = {}          # widget -> dict(s, anim, pm)
+        self._grabbing = None
+        self._anims = []
+
+    # ── 按下縮放 ──
+    def _target(self, obj) -> bool:
+        if not isinstance(obj, (QPushButton, QToolButton)):
+            return False
+        if obj.property('noPressScale'):
+            return False
+        return obj.isEnabled() and obj.isVisible()
+
+    def _grab(self, w):
+        # 不畫視窗底色（DrawWindowBackground），膠囊外的四角才會是透明的
+        from PyQt6.QtGui import QRegion
+        dpr = w.devicePixelRatioF() or 1.0
+        pm = QPixmap(max(1, int(w.width() * dpr)), max(1, int(w.height() * dpr)))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        self._grabbing = w
+        try:
+            w.render(pm, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        finally:
+            self._grabbing = None
+        return pm
+
+    def _press(self, w, down: bool):
+        if not _alive(w) or not w.isVisible():
+            self._st.pop(w, None)
+            return
+        st = self._st.get(w)
+        if st is None:
+            if not down:
+                return
+            st = {'s': 1.0, 'anim': None, 'pm': None}
+            self._st[w] = st
+            try:
+                w.destroyed.connect(lambda *_a, ww=w: self._st.pop(ww, None))
+            except Exception:
+                pass
+        st['pm'] = self._grab(w)
+        if st['anim'] is not None:
+            st['anim'].stop()
+        from PyQt6.QtCore import QVariantAnimation, QEasingCurve
+        an = QVariantAnimation(self)
+        an.setStartValue(float(st['s']))
+        an.setEndValue(self.SCALE if down else 1.0)
+        if down:
+            an.setDuration(110)
+            an.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        else:
+            an.setDuration(460)
+            an.setEasingCurve(spring_curve('bouncy'))
+
+        def step(v, ww=w):
+            s = self._st.get(ww)
+            if s is None or not _alive(ww):
+                an.stop()
+                return
+            s['s'] = float(v)
+            ww.update()
+
+        def done(ww=w, d=down):
+            s = self._st.get(ww)
+            if s is not None and not d:
+                self._st.pop(ww, None)
+                if _alive(ww):
+                    ww.update()
+        an.valueChanged.connect(step)
+        an.finished.connect(done)
+        st['anim'] = an
+        an.start()
+
+    def _paint_scaled(self, w) -> bool:
+        st = self._st.get(w)
+        if st is None or st['pm'] is None or abs(st['s'] - 1.0) < 1e-3:
+            return False
+        s = st['s']
+        p = QPainter(w)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx, cy = w.width() / 2.0, w.height() / 2.0
+        p.translate(cx, cy)
+        p.scale(s, s)
+        p.translate(-cx, -cy)
+        p.drawPixmap(0, 0, st['pm'])
+        p.end()
+        return True
+
+    # ── 對話框與彈出視窗 ──
+    def _pop_dialog(self, dlg):
+        if not _alive(dlg) or not dlg.isVisible():
+            return
+        from PyQt6.QtCore import (QPropertyAnimation, QParallelAnimationGroup,
+                                  QEasingCurve)
+        end = dlg.pos()
+        grp = QParallelAnimationGroup(dlg)
+        a1 = QPropertyAnimation(dlg, b'windowOpacity', grp)
+        a1.setStartValue(0.0)
+        a1.setEndValue(1.0)
+        a1.setDuration(220)
+        a1.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        a2 = QPropertyAnimation(dlg, b'pos', grp)
+        a2.setStartValue(end + QPoint(0, 18))
+        a2.setEndValue(end)
+        a2.setDuration(520)
+        a2.setEasingCurve(spring_curve('bouncy'))
+        grp.addAnimation(a1)
+        grp.addAnimation(a2)
+
+        def fin():
+            if _alive(dlg):
+                dlg.setWindowOpacity(1.0)
+        grp.finished.connect(fin)
+        grp.start(QParallelAnimationGroup.DeletionPolicy.DeleteWhenStopped)
+
+    def _fade_in(self, w, ms: int = 150):
+        if not _alive(w):
+            return
+        from PyQt6.QtCore import QPropertyAnimation, QEasingCurve
+        a = QPropertyAnimation(w, b'windowOpacity', w)
+        a.setStartValue(0.0)
+        a.setEndValue(1.0)
+        a.setDuration(ms)
+        a.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        a.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+
+    def _polish(self, obj):
+        cls = obj.metaObject().className()
+        if isinstance(obj, QMenu):
+            obj.setWindowFlags(obj.windowFlags()
+                               | Qt.WindowType.FramelessWindowHint
+                               | Qt.WindowType.NoDropShadowWindowHint)
+            Frost.install(obj, 12)
+        elif cls == 'QComboBoxPrivateContainer':
+            obj.setWindowFlags(obj.windowFlags()
+                               | Qt.WindowType.FramelessWindowHint
+                               | Qt.WindowType.NoDropShadowWindowHint)
+            Frost.install(obj, 12)
+        elif isinstance(obj, QComboBox):
+            # 下拉清單的項目要用 QStyledItemDelegate，樣式表的圓角選取列才會生效
+            if not isinstance(obj.itemDelegate(), QStyledItemDelegate) or \
+                    obj.itemDelegate().metaObject().className() != 'QStyledItemDelegate':
+                obj.setItemDelegate(QStyledItemDelegate(obj))
+        elif cls == 'QTipLabel':
+            obj.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        elif isinstance(obj, QDialog):
+            CardShadows.install(obj)
+        elif isinstance(obj, QScrollArea):
+            QTimer.singleShot(0, lambda sa=obj: self._scroll_host(sa))
+
+    def _scroll_host(self, sa):
+        """對話框裡捲動區的內容頁也要畫卡片陰影（不然會被捲動區蓋掉）。"""
+        if not _alive(sa) or sa.property('noCardHost'):
+            return
+        if not isinstance(sa.window(), QDialog):
+            return
+        w = sa.widget()
+        if w is not None:
+            CardShadows.install(w)
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t == QEvent.Type.Paint:
+            if obj is not self._grabbing and obj in self._st:
+                return self._paint_scaled(obj)
+            return False
+        if t == QEvent.Type.MouseButtonPress:
+            if ev.button() == Qt.MouseButton.LeftButton and self._target(obj):
+                QTimer.singleShot(0, lambda w=obj: self._press(w, True))
+            return False
+        if t == QEvent.Type.MouseButtonRelease:
+            if obj in self._st:
+                QTimer.singleShot(0, lambda w=obj: self._press(w, False))
+            return False
+        if t == QEvent.Type.Polish:
+            if isinstance(obj, QWidget):
+                try:
+                    self._polish(obj)
+                except Exception:
+                    pass
+            return False
+        if t == QEvent.Type.Show and isinstance(obj, QWidget) and obj.isWindow():
+            if isinstance(obj, QDialog) and not isinstance(obj, QFileDialog) \
+                    and not obj.property('noPop'):
+                obj.setWindowOpacity(0.0)
+                QTimer.singleShot(0, lambda d=obj: self._pop_dialog(d))
+            elif isinstance(obj, QMenu) or \
+                    obj.metaObject().className() == 'QComboBoxPrivateContainer':
+                obj.setWindowOpacity(0.0)
+                QTimer.singleShot(0, lambda w=obj: self._fade_in(w, 140))
+        return False
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 線條圖示（類 SF Symbols：圓角端點、1.7px 線寬、24 格網）
+# ══════════════════════════════════════════════════════════════════════════════
+def _icon_path(name: str) -> QPainterPath:
+    P = QPainterPath()
+
+    def poly(*pts, close=False):
+        P.moveTo(*pts[0])
+        for q in pts[1:]:
+            P.lineTo(*q)
+        if close:
+            P.closeSubpath()
+
+    def circle(cx, cy, r):
+        P.addEllipse(QPointF(cx, cy), r, r)
+
+    def rrect(x, y, w, h, r):
+        P.addRoundedRect(QRectF(x, y, w, h), r, r)
+
+    if name == 'folder':
+        P.moveTo(3, 8)
+        P.lineTo(3, 6.6); P.quadTo(3, 5, 4.6, 5); P.lineTo(9, 5); P.lineTo(11, 7)
+        P.lineTo(19.4, 7); P.quadTo(21, 7, 21, 8.6); P.lineTo(21, 17.4)
+        P.quadTo(21, 19, 19.4, 19); P.lineTo(4.6, 19); P.quadTo(3, 19, 3, 17.4)
+        P.closeSubpath()
+        poly((3, 10), (21, 10))
+    elif name == 'chevron.left':
+        poly((14.5, 5), (8, 12), (14.5, 19))
+    elif name == 'chevron.right':
+        poly((9.5, 5), (16, 12), (9.5, 19))
+    elif name == 'chevron.up':
+        poly((5.5, 15), (12, 8.5), (18.5, 15))
+    elif name == 'chevron.down':
+        poly((5.5, 9), (12, 15.5), (18.5, 9))
+    elif name in ('zoom.in', 'zoom.out'):
+        circle(10.5, 10.5, 6.5)
+        poly((15.3, 15.3), (20, 20))
+        poly((7.8, 10.5), (13.2, 10.5))
+        if name == 'zoom.in':
+            poly((10.5, 7.8), (10.5, 13.2))
+    elif name == 'reset':
+        rect = QRectF(4.5, 4.5, 15, 15)
+        P.arcMoveTo(rect, 150)
+        P.arcTo(rect, 150, -300)
+        poly((4.2, 4.6), (5.3, 9.0), (9.6, 7.6))
+    elif name == 'ruler':
+        rrect(2.5, 8, 19, 8, 2)
+        for x, l in ((6.5, 3.2), (10, 2.2), (13.5, 3.2), (17, 2.2)):
+            poly((x, 8), (x, 8 + l))
+    elif name == 'waveform':
+        poly((2, 12.5), (6.5, 12.5), (8.5, 9), (10.5, 16.5), (13, 4.5),
+             (15.5, 15), (17, 12.5), (22, 12.5))
+    elif name == 'pencil':
+        poly((14.8, 5.2), (18.8, 9.2), (8.8, 19.2), (4.2, 19.8), (4.8, 15.2), close=True)
+        poly((12.6, 7.4), (16.6, 11.4))
+    elif name == 'trash':
+        poly((4, 6.5), (20, 6.5))
+        poly((9, 6.5), (9, 4.5), (15, 4.5), (15, 6.5))
+        P.moveTo(6, 6.5); P.lineTo(7, 18.6); P.quadTo(7.2, 20.4, 9, 20.4)
+        P.lineTo(15, 20.4); P.quadTo(16.8, 20.4, 17, 18.6); P.lineTo(18, 6.5)
+        poly((10, 10), (10, 16.8)); poly((14, 10), (14, 16.8))
+    elif name == 'slider':
+        for y, kx in ((6, 9), (12, 15), (18, 7)):
+            poly((3, y), (kx - 2.3, y)); circle(kx, y, 2.3); poly((kx + 2.3, y), (21, y))
+    elif name == 'import':
+        poly((12, 3.5), (12, 14.5)); poly((7.8, 10.5), (12, 14.7), (16.2, 10.5))
+        poly((4.5, 13), (4.5, 18.4)); P.quadTo(4.5, 20, 6.1, 20)
+        P.lineTo(17.9, 20); P.quadTo(19.5, 20, 19.5, 18.4); P.lineTo(19.5, 13)
+    elif name == 'camera':
+        P.moveTo(5, 7.5); P.lineTo(8, 7.5); P.lineTo(9.6, 5); P.lineTo(14.4, 5)
+        P.lineTo(16, 7.5); P.lineTo(19, 7.5); P.quadTo(21, 7.5, 21, 9.5)
+        P.lineTo(21, 17.5); P.quadTo(21, 19.5, 19, 19.5); P.lineTo(5, 19.5)
+        P.quadTo(3, 19.5, 3, 17.5); P.lineTo(3, 9.5); P.quadTo(3, 7.5, 5, 7.5)
+        circle(12, 13.3, 3.6)
+    elif name == 'clock':
+        circle(12, 12, 8.5)
+        poly((12, 7.2), (12, 12), (15.2, 14))
+    elif name == 'help':
+        circle(12, 12, 8.5)
+        P.moveTo(9.4, 9.6)
+        P.cubicTo(9.4, 6.4, 14.6, 6.4, 14.6, 9.6)
+        P.cubicTo(14.6, 11.6, 12, 11.6, 12, 13.8)
+        circle(12, 16.6, 0.35)
+    elif name == 'chart':
+        rrect(4, 13, 3.6, 7, 1.2); rrect(10.2, 8, 3.6, 12, 1.2); rrect(16.4, 4, 3.6, 16, 1.2)
+    elif name == 'layers':
+        poly((12, 4), (20.5, 8.6), (12, 13.2), (3.5, 8.6), close=True)
+        poly((3.5, 12.6), (12, 17.2), (20.5, 12.6))
+        poly((3.5, 16.2), (12, 20.8), (20.5, 16.2))
+    elif name == 'plus':
+        poly((12, 5), (12, 19)); poly((5, 12), (19, 12))
+    elif name == 'pin':
+        circle(12, 8, 3.6); poly((12, 11.6), (12, 20.5))
+    elif name == 'heart.waveform':
+        P.moveTo(12, 20.2)
+        P.cubicTo(5.4, 15.4, 2.6, 12.2, 2.6, 8.6)
+        P.cubicTo(2.6, 5.6, 4.9, 3.6, 7.5, 3.6)
+        P.cubicTo(9.4, 3.6, 11, 4.7, 12, 6.3)
+        P.cubicTo(13, 4.7, 14.6, 3.6, 16.5, 3.6)
+        P.cubicTo(19.1, 3.6, 21.4, 5.6, 21.4, 8.6)
+        P.cubicTo(21.4, 12.2, 18.6, 15.4, 12, 20.2)
+        poly((5.5, 11.5), (9, 11.5), (10.3, 9), (12, 14.2), (13.6, 7.8), (15, 11.5), (18.5, 11.5))
+    elif name == 'doc':
+        P.moveTo(6.5, 3.5); P.lineTo(13.5, 3.5); P.lineTo(18.5, 8.5); P.lineTo(18.5, 19)
+        P.quadTo(18.5, 20.5, 17, 20.5); P.lineTo(7, 20.5); P.quadTo(5.5, 20.5, 5.5, 19)
+        P.lineTo(5.5, 5); P.quadTo(5.5, 3.5, 7, 3.5)
+        poly((13.5, 3.5), (13.5, 8.5), (18.5, 8.5))
+    return P
+
+
+_ICON_CACHE: dict = {}
+
+
+def line_icon_pixmap(name: str, color, size: int = 18, width: float = 1.7,
+                     dpr: float = 2.0) -> QPixmap:
+    col = qcolor(color) if isinstance(color, str) else QColor(color)
+    key = (name, col.rgba(), size, width, dpr)
+    pm = _ICON_CACHE.get(key)
+    if pm is not None:
+        return pm
+    pm = QPixmap(int(size * dpr), int(size * dpr))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(size / 24.0, size / 24.0)
+    pen = QPen(col, width * 24.0 / size)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(_icon_path(name))
+    p.end()
+    _ICON_CACHE[key] = pm
+    return pm
+
+
+def line_icon(name: str, color: str = 'text', on_color: str = 'on_accent',
+              size: int = 18) -> QIcon:
+    """一般狀態用 color，被選取（checked）時用 on_color，停用時用淡灰。"""
+    ic = QIcon()
+    for dpr in (1.0, 2.0):
+        ic.addPixmap(line_icon_pixmap(name, color, size, dpr=dpr),
+                     QIcon.Mode.Normal, QIcon.State.Off)
+        ic.addPixmap(line_icon_pixmap(name, on_color, size, dpr=dpr),
+                     QIcon.Mode.Normal, QIcon.State.On)
+        ic.addPixmap(line_icon_pixmap(name, color, size, dpr=dpr),
+                     QIcon.Mode.Active, QIcon.State.Off)
+        ic.addPixmap(line_icon_pixmap(name, on_color, size, dpr=dpr),
+                     QIcon.Mode.Active, QIcon.State.On)
+        for st in (QIcon.State.Off, QIcon.State.On):
+            ic.addPixmap(line_icon_pixmap(name, 'tertiary', size, dpr=dpr),
+                         QIcon.Mode.Disabled, st)
+    return ic
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# iOS 分段控制器（Segmented Control）
+# ══════════════════════════════════════════════════════════════════════════════
+class SegmentedControl(QWidget):
+    """灰色軌道上一塊會用彈簧滑動的白色滑塊。
+
+    currentChanged(int) 只在使用者操作時發出；程式呼叫 setCurrentIndex
+    預設不發訊號（跟頁面狀態同步時不會繞回來）。"""
+
+    currentChanged = pyqtSignal(int)
+
+    def __init__(self, items, parent=None, compact: bool = False):
+        super().__init__(parent)
+        self._items = list(items)
+        self._idx = 0
+        self._pos = 0.0          # 滑塊位置（以分段為單位，可為小數）
+        self._press = -1
+        self._hover = -1
+        self._thumb_scale = 1.0
+        self._compact = compact
+        self._kbd_focus = False
+        self._anim = None
+        self._sanim = None
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(28 if compact else 32)
+
+    # ── API ──
+    def count(self) -> int:
+        return len(self._items)
+
+    def currentIndex(self) -> int:
+        return self._idx
+
+    def setItemText(self, i: int, text: str):
+        self._items[i] = text
+        self.updateGeometry()
+        self.update()
+
+    def setCurrentIndex(self, i: int, animate: bool = True, emit: bool = False):
+        i = max(0, min(len(self._items) - 1, int(i)))
+        changed = (i != self._idx)
+        self._idx = i
+        if animate and self.isVisible():
+            from PyQt6.QtCore import QVariantAnimation
+            if self._anim is not None:
+                self._anim.stop()
+            an = QVariantAnimation(self)
+            an.setStartValue(float(self._pos))
+            an.setEndValue(float(i))
+            an.setDuration(480)
+            an.setEasingCurve(spring_curve('snappy'))
+            an.valueChanged.connect(self._set_pos)
+            self._anim = an
+            an.start()
+        else:
+            self._pos = float(i)
+            self.update()
+        if changed and emit:
+            self.currentChanged.emit(i)
+
+    def _set_pos(self, v):
+        self._pos = float(v)
+        self.update()
+
+    def _set_scale(self, v):
+        self._thumb_scale = float(v)
+        self.update()
+
+    def _animate_scale(self, target: float, spring: bool):
+        from PyQt6.QtCore import QVariantAnimation, QEasingCurve
+        if self._sanim is not None:
+            self._sanim.stop()
+        an = QVariantAnimation(self)
+        an.setStartValue(float(self._thumb_scale))
+        an.setEndValue(float(target))
+        an.setDuration(420 if spring else 110)
+        an.setEasingCurve(spring_curve('bouncy') if spring
+                          else QEasingCurve(QEasingCurve.Type.OutCubic))
+        an.valueChanged.connect(self._set_scale)
+        self._sanim = an
+        an.start()
+
+    # ── 尺寸 ──
+    def _font(self, bold: bool) -> QFont:
+        f = QFont(self.font())
+        f.setPixelSize(12 if self._compact else 13)
+        f.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Medium)
+        return f
+
+    def sizeHint(self) -> QSize:
+        fm = QFontMetrics(self._font(True))
+        w = sum(fm.horizontalAdvance(t) + 28 for t in self._items) + 4
+        return QSize(max(w, 60), self.height())
+
+    def minimumSizeHint(self) -> QSize:
+        fm = QFontMetrics(self._font(True))
+        w = sum(fm.horizontalAdvance(t) + 14 for t in self._items) + 4
+        return QSize(w, self.height())
+
+    def _seg_w(self) -> float:
+        return (self.width() - 4) / max(1, len(self._items))
+
+    def _index_at(self, x: float) -> int:
+        return max(0, min(len(self._items) - 1, int((x - 2) // max(1.0, self._seg_w()))))
+
+    # ── 繪製 ──
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        h = self.height()
+        tr = 9.0 if not self._compact else 8.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(qcolor('fill'))
+        p.drawRoundedRect(QRectF(0, 0, self.width(), h), tr, tr)
+        sw = self._seg_w()
+        n = len(self._items)
+        # 分隔線（滑塊兩側不畫）
+        for k in range(1, n):
+            if abs(k - self._pos) < 1.0 or abs(k - 1 - self._pos) < 1.0:
+                continue
+            x = 2 + k * sw
+            p.fillRect(QRectF(x - 0.5, h * 0.28, 1, h * 0.44), qcolor('fill3'))
+        # 按住時的淡色回饋
+        if 0 <= self._hover < n and self._hover != self._idx and self.isEnabled():
+            p.setBrush(qcolor('fill2'))
+            p.drawRoundedRect(QRectF(2 + self._hover * sw, 2, sw, h - 4), tr - 2, tr - 2)
+        # 滑塊：白色＋柔和陰影
+        thumb = QRectF(2 + self._pos * sw, 2, sw, h - 4)
+        if self._thumb_scale != 1.0:
+            c = thumb.center()
+            tw, th = thumb.width() * self._thumb_scale, thumb.height() * self._thumb_scale
+            thumb = QRectF(c.x() - tw / 2, c.y() - th / 2, tw, th)
+        for grow, a in ((1.5, 0.05), (0.5, 0.07)):
+            p.setBrush(QColor(0, 0, 0, int(255 * a * (2.2 if DARK else 1.0))))
+            p.drawRoundedRect(thumb.adjusted(-grow, -grow + 1, grow, grow + 1),
+                              tr - 2 + grow, tr - 2 + grow)
+        p.setBrush(qcolor('thumb'))
+        p.drawRoundedRect(thumb, tr - 2, tr - 2)
+        # 文字
+        for k, t in enumerate(self._items):
+            sel = (k == self._idx)
+            p.setFont(self._font(sel))
+            col = qcolor('text') if self.isEnabled() else qcolor('tertiary')
+            if not sel and self.isEnabled():
+                col = qcolor('text')
+                col.setAlphaF(0.78)
+            p.setPen(col)
+            p.drawText(QRectF(2 + k * sw, 0, sw, h),
+                       int(Qt.AlignmentFlag.AlignCenter), t)
+        if self.hasFocus() and self._kbd_focus:
+            pen = QPen(qcolor('accent'), 2)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(1, 1, self.width() - 2, h - 2), tr, tr)
+        p.end()
+
+    # ── 互動 ──
+    def mousePressEvent(self, ev):
+        if ev.button() != Qt.MouseButton.LeftButton:
+            return
+        self._press = self._index_at(ev.position().x())
+        if self._press == self._idx:
+            self._animate_scale(0.95, False)
+        self._hover = self._press
+        self.update()
+
+    def mouseMoveEvent(self, ev):
+        if self._press >= 0:
+            self._hover = self._index_at(ev.position().x())
+            self.update()
+
+    def mouseReleaseEvent(self, ev):
+        if self._press < 0:
+            return
+        i = self._index_at(ev.position().x())
+        self._press = -1
+        self._hover = -1
+        if self._thumb_scale != 1.0:
+            self._animate_scale(1.0, True)
+        if self.rect().contains(ev.position().toPoint()):
+            self.setCurrentIndex(i, animate=True, emit=True)
+        self.update()
+
+    def leaveEvent(self, ev):
+        self._hover = -1
+        self.update()
+
+    def keyPressEvent(self, ev):
+        k = ev.key()
+        if k in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            d = -1 if k == Qt.Key.Key_Left else 1
+            self.setCurrentIndex(self._idx + d, animate=True, emit=True)
+        else:
+            super().keyPressEvent(ev)
+
+    def changeEvent(self, ev):
+        super().changeEvent(ev)
+        self.update()
+
+    def focusInEvent(self, ev):
+        # 只有用鍵盤（Tab）移到這裡才畫焦點框；滑鼠點擊不畫
+        self._kbd_focus = ev.reason() in (Qt.FocusReason.TabFocusReason,
+                                          Qt.FocusReason.BacktabFocusReason)
+        super().focusInEvent(ev)
+        self.update()
+
+    def focusOutEvent(self, ev):
+        self._kbd_focus = False
+        super().focusOutEvent(ev)
+        self.update()
+
+
+def segmented_from_radios(radios, labels=None, parent=None,
+                          compact: bool = False) -> SegmentedControl:
+    """用一組 QRadioButton 建立分段控制器。
+
+    單選鈕仍是狀態的來源（原本讀 isChecked()、接 toggled 的程式不用改），
+    只是不再顯示；分段控制器與它們雙向同步。"""
+    seg = SegmentedControl(labels or [r.text() for r in radios], parent, compact)
+    for r in radios:
+        r.setParent(seg)
+        r.setVisible(False)
+
+    def sync(*_):
+        for k, r in enumerate(radios):
+            if r.isChecked():
+                if seg.currentIndex() != k:
+                    seg.setCurrentIndex(k, animate=True)
+                break
+
+    def pick(k):
+        if not radios[k].isChecked():
+            radios[k].click()       # 跟真的點單選鈕一樣（含 QButtonGroup 訊號）
+    for r in radios:
+        r.toggled.connect(sync)
+    seg.currentChanged.connect(pick)
+    sync()
+    seg.setCurrentIndex(seg.currentIndex(), animate=False)
+    for k, r in enumerate(radios):
+        if r.isChecked():
+            seg.setCurrentIndex(k, animate=False)
+
+    def en(*_):
+        seg.setEnabled(all(r.isEnabled() for r in radios))
+    en()
+    return seg
+
+
+class _FadeVeil(QWidget):
+    """蓋在元件上、卡片底色的遮罩；透明度從 1 降到 0 就是淡入。"""
+
+    def __init__(self, target, color: str = 'card', alpha: float = 1.0):
+        super().__init__(target)
+        self._a = float(alpha)
+        self._col = color
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setGeometry(target.rect())
+        target.installEventFilter(self)
+        self.show()
+        self.raise_()
+
+    def set_alpha(self, a: float):
+        self._a = max(0.0, min(1.0, float(a)))
+        self.update()
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.Resize:
+            self.setGeometry(obj.rect())
+        return False
+
+    def paintEvent(self, ev):
+        if self._a <= 0.0:
+            return
+        p = QPainter(self)
+        p.fillRect(self.rect(), qcolor(self._col, self._a))
+        p.end()
+
+
+def make_card(widget, radius: int = R_CARD_LG, name: str = ''):
+    """把一般元件變成白色大圓角卡片（陰影由所在容器的 CardShadows 繪製）。"""
+    if not name:
+        name = f'card{id(widget)}'
+    widget.setObjectName(name)
+    widget.setProperty('card', True)
+    widget.setProperty('cardRadius', radius)
+    widget.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+    widget.setStyleSheet(
+        (widget.styleSheet() or '') +
+        f'QWidget#{name}{{background:{C["card"]};border:1px solid {C["hair"]};'
+        f'border-radius:{radius}px;}}')
+    return widget
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 工具函數
@@ -344,8 +1711,6 @@ def fmt_ms(sec: float) -> str:
 
 # 開檔對話框要停在哪個資料夾。優先用「目前開著的檔案」所在位置，
 # 沒有開檔（起始畫面）時用上一次成功開檔的位置，跨程式重啟也記得。
-# 設定儲存名稱沿用舊名，升級到 V5 後仍保留原本記住的資料夾等偏好設定
-_SETTINGS_ORG, _SETTINGS_APP = 'ECGAnalyzer', 'ECG Analyzer V4'
 
 
 def remember_dir(path: str):
@@ -379,6 +1744,16 @@ def last_open_dir(current_path: str | None = None) -> str:
     except Exception:
         pass
     return ''
+
+
+def _set_wait_cursor():
+    """顯示「忙碌中」游標。
+    macOS 上 Qt 的 WaitCursor 是用內建圖片產生的，新版 macOS 在
+    QImage::toCGImage() 會因色彩空間無效直接 SIGTRAP 閃退（code 133），
+    所以 macOS 不設定游標，靠狀態列／載入畫面顯示進度即可。"""
+    if sys.platform == 'darwin':
+        return
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
 
 
 class WrapLabel(QLabel):
@@ -432,13 +1807,15 @@ class HelpPopup(QFrame):
         super().__init__(None, Qt.WindowType.ToolTip |
                          Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setObjectName('helpPopup')
         self.setStyleSheet(
-            f'QFrame{{background:{C["panel"]};border:1px solid {C["accent"]};'
-            f'border-radius:6px;}}'
-            f'QLabel{{color:{C["text"]};font-size:11px;background:transparent;'
+            f'QFrame#helpPopup{{background:{C["glass_hi"]};border:1px solid {C["hair"]};'
+            f'border-radius:14px;}}'
+            f'QLabel{{color:{C["text"]};font-size:12px;background:transparent;'
             f'border:none;}}')
         v = QVBoxLayout(self)
-        v.setContentsMargins(10, 8, 10, 8)
+        v.setContentsMargins(14, 11, 14, 11)
         self.lbl = QLabel(text)
         self.lbl.setWordWrap(True)
         self.lbl.setMinimumWidth(300)
@@ -494,15 +1871,17 @@ class HelpBadge(QLabel):
         pn.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         col = QColor(C['accent'])
         r = QRectF(0.5, 0.5, d - 1.0, d - 1.0)
+        pn.setPen(Qt.PenStyle.NoPen)
         if self._pinned:
             pn.setBrush(col)
-            pn.setPen(col)
             pn.drawEllipse(r)
-            pn.setPen(QColor(C['bg']))
+            pn.setPen(QColor(C['on_accent']))
         else:
-            pn.setBrush(Qt.BrushStyle.NoBrush)
-            pn.setPen(col)
+            soft = QColor(col)
+            soft.setAlphaF(0.14)
+            pn.setBrush(soft)
             pn.drawEllipse(r)
+            pn.setPen(col)
         f = QFont(self.font())
         f.setBold(True)
         f.setPixelSize(max(8, int(d * 0.62)))
@@ -519,6 +1898,7 @@ class HelpBadge(QLabel):
     def _place(self):
         if self._pop is None:
             self._pop = HelpPopup(self._text)
+            Frost.install(self._pop, 14, source=self)
         self._pop.set_text(self._text)
         g = self.mapToGlobal(QPoint(0, self.height() + 4))
         scr = self.screen().availableGeometry() if self.screen() else None
@@ -1418,7 +2798,46 @@ SKNA_DEFAULTS = {
     's3_detrend':    True,     # S3 後移除慢速漂移
     'nact_compat':   True,     # 另外輸出 Nerveact 相容的 aSKNA（逐窗單向濾波）
     'nact_win':      10.0,     # Nerveact 相容模式的切窗長度 (s)
+    # 額外的 SKNA 軌道（軌道 4、5…）：每個 {'src_ch', 'bp_lo', 'bp_hi'}。
+    # 預設沒有；在「SKNA 設定」裡手動新增。用 tuple 當預設值，避免
+    # dict(SKNA_DEFAULTS) 複製出來的設定共用同一個可變清單。
+    'extra_tracks':  (),
 }
+
+SKNA_MAX_TRACKS = 6           # 畫面上的軌道總數上限（含軌道 1 的 ECG）
+SKNA_MAX_EXTRA_TRACKS = SKNA_MAX_TRACKS - 3   # 可新增的 SKNA 軌道：軌道 4～6
+
+
+def skna_extra_tracks(cfg: dict) -> list:
+    """額外 SKNA 軌道清單（已補齊欄位、過濾掉不完整的項目）。"""
+    out = []
+    for t in (cfg.get('extra_tracks') or ()):
+        try:
+            out.append({'src_ch': int(t.get('src_ch', cfg.get('src_ch') or 0)),
+                        'bp_lo': float(t.get('bp_lo', 500.0)),
+                        'bp_hi': float(t.get('bp_hi', 1000.0))})
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return out[:SKNA_MAX_EXTRA_TRACKS]
+
+
+def res_extras(res: dict, cfg: dict) -> list:
+    """區間結果裡的額外軌道指標，長度對齊目前設定的額外軌道數。
+
+    設定剛改過、還沒重算的舊結果會缺項，缺的補空 dict（顯示成「—」）。"""
+    n = len(skna_extra_tracks(cfg))
+    ex = list((res or {}).get('extras') or []) if (res or {}).get('ok') else []
+    out = []
+    for k in range(n):
+        e = ex[k] if k < len(ex) else {}
+        out.append({'band': skna_band_label(cfg, k + 3),
+                    'all': e.get('all') or {}, 'nact': e.get('nact') or {}})
+    return out
+
+
+def skna_band_count(cfg: dict) -> int:
+    """SKNA 帶通軌道總數：軌道 2、軌道 3，加上額外新增的軌道。"""
+    return 2 + len(skna_extra_tracks(cfg))
 
 
 def peak_decimate(t: np.ndarray, y: np.ndarray, max_pts: int):
@@ -1587,10 +3006,21 @@ def _butter_band_sos(order: int, wlo: float, whi: float):
 
 
 def skna_band_cfg(cfg: dict, band: int = 1) -> dict:
-    """band=1 → 軌道 2 的帶通（bp_lo/bp_hi）；band=2 → 軌道 3（bp_lo2/bp_hi2）。
+    """band=1 → 軌道 2 的帶通（bp_lo/bp_hi）；band=2 → 軌道 3（bp_lo2/bp_hi2）；
+    band=3、4… → 額外新增的軌道 4、5…（extra_tracks）。
 
     回傳的 cfg 一律把帶通放在 bp_lo/bp_hi，下游函式不必知道是哪一軌。
     """
+    if band >= 3:
+        ex = skna_extra_tracks(cfg)
+        k = band - 3
+        if k >= len(ex):
+            return cfg
+        c = dict(cfg)
+        c['bp_lo'] = ex[k]['bp_lo']
+        c['bp_hi'] = ex[k]['bp_hi']
+        c['src_ch'] = ex[k]['src_ch']
+        return c
     if band != 2:
         return cfg
     c = dict(cfg)
@@ -1611,6 +3041,12 @@ def skna_band_label(cfg: dict, band: int = 1) -> str:
     """欄位名稱用的軌道標示：帶通範圍；兩軌來源通道不同時前面加上通道。"""
     c = skna_band_cfg(cfg, band)
     b = f"{float(c.get('bp_lo', 500.0)):.0f}–{float(c.get('bp_hi', 1000.0)):.0f}"
+    if band >= 3:
+        # 額外軌道一律標上軌道編號（欄位名稱才不會跟軌道 2／3 重複）；
+        # 來源通道跟軌道 2 不同時也標出通道
+        if c.get('src_ch') != cfg.get('src_ch'):
+            b = f"CH{c['src_ch']} {b}"
+        return f"軌{band + 1} {b}"
     if skna_tracks_differ(cfg):
         b = f"CH{c['src_ch']} {b}"
     return b
@@ -2000,6 +3436,35 @@ def analyze_skna_interval(data, cfg: dict, t0: float, t1: float,
             m_nact2 = skna_metrics(rsna_n2, fs2, scale2)
             m_nact2['n_win'] = n_win2
 
+    # 額外新增的 SKNA 軌道（軌道 4、5…）：各自的來源通道與帶通
+    extras = []
+    for band in range(3, skna_band_count(cfg) + 1):
+        cfgx = skna_band_cfg(cfg, band)
+        chx = cfgx['src_ch']
+        if chx is None or not (0 <= chx < data.n_ch):
+            extras.append({'band': skna_band_label(cfg, band), 'track': band + 1,
+                           'all': {}, 'nact': {}, 'bad_pct': 0.0})
+            continue
+        fsx = data.fs_of(chx)
+        scalex, _ux = unit_to_uv(data.ch_units[chx])
+        _tx, rsnax, _ex = skna_segment(data, chx, t0, t1, cfgx)
+        m_x = skna_metrics(rsnax, fsx, scalex) if len(rsnax) else {}
+        bad_x = bad_pct
+        if chx != ch:
+            _trx, rawx = data.segment(chx, t0, t1)
+            if len(rawx):
+                _sx, _fx, bad_x = defect_pct(
+                    rawx, fsx, rep_.get(chx, {}).get('rails'))
+        m_nx = {}
+        if cfg.get('nact_compat'):
+            rsna_nx, n_winx = skna_nerveact_compat(data, chx, t0, t1, cfgx)
+            if len(rsna_nx):
+                m_nx = skna_metrics(rsna_nx, fsx, scalex)
+                m_nx['n_win'] = n_winx
+        extras.append({'band': skna_band_label(cfg, band), 'track': band + 1,
+                       'src_ch': chx, 'all': m_x, 'nact': m_nx,
+                       'bad_pct': bad_x})
+
     hr = np.nan
     rr_cv = np.nan
     n_beat = 0
@@ -2033,6 +3498,9 @@ def analyze_skna_interval(data, cfg: dict, t0: float, t1: float,
             flags.append(f'RR 不穩(CV {rr_cv:.0f}%)')
     if ch2 != ch and bad_pct2 >= 1.0:
         flags.append(f'軌道 3 訊號無效 {bad_pct2:.0f}%')
+    for ex in extras:
+        if ex.get('src_ch', ch) != ch and ex.get('bad_pct', 0.0) >= 1.0:
+            flags.append(f"軌道 {ex['track']} 訊號無效 {ex['bad_pct']:.0f}%")
     if m_all.get('valid') and m_all.get('peak', 0) > 0:
         crest = m_all['peak'] / max(m_all['aSKNA'], 1e-12)
         if crest > 60:
@@ -2050,6 +3518,7 @@ def analyze_skna_interval(data, cfg: dict, t0: float, t1: float,
         'all': m_all, 's3': m_s3, 'nact': m_nact,
         'all2': m_all2, 'nact2': m_nact2, 'bad_pct2': bad_pct2,
         'band1': skna_band_label(cfg, 1), 'band2': skna_band_label(cfg, 2),
+        'extras': extras,
         'hr': hr, 'rr_cv': rr_cv, 'n_beat': n_beat,
         'sat_pct': sat_pct, 'flat_pct': flat_pct, 'bad_pct': bad_pct,
         'flags': flags,
@@ -2063,6 +3532,7 @@ def guess_skna_channels(data):
       - SKNA 來源：取樣率最高（頻寬才夠做 500–1500 Hz），名稱含 skna/
         tungsten/sna/nerve 者優先；名稱含 'raw' 再加分，因為已經被儀器
         濾過的通道再濾一次會疊上來路不明的第二層濾波器。
+      - 若有名稱含 'tungsten raw' 的通道（通常為 CH1），一律以它為預設來源。
       - ECG 參考：名稱含 ecg/ekg 者優先。
     """
     n = data.n_ch
@@ -2107,7 +3577,15 @@ def guess_skna_channels(data):
         s_ += fss[i] / 1e6
         return s_
 
-    src = max(range(n), key=src_score)
+    # 預設以「tungsten raw」通道（通常是 CH1）為 SKNA 來源：
+    # 名稱同時含 tungsten 與 raw 者直接採用；有多個時優先選 CH1，
+    # 其次依原本評分。找不到才退回一般評分規則。
+    tung_raw = [i for i in range(n)
+                if 'tungsten' in names[i] and 'raw' in names[i]]
+    if tung_raw:
+        src = 1 if 1 in tung_raw else max(tung_raw, key=src_score)
+    else:
+        src = max(range(n), key=src_score)
     ecg = max(range(n), key=ecg_score)
     return src, ecg
 
@@ -2367,9 +3845,17 @@ class SidePanel(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumWidth(260)
-        self.setMaximumWidth(340)
+        self._skna_cfg_ref = None
+        self.setMinimumWidth(270)
+        self.setMaximumWidth(360)
         self._build()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        sb = self._scroll.verticalScrollBar()
+        w = self.width() - (sb.width() if sb.isVisible() else 0)
+        self.header.setGeometry(0, 0, max(0, w), self.header.height())
+        self.header.raise_()
 
     def _build(self):
         # 側邊欄內容比視窗高的時候（尤其 SKNA 頁多了兩個群組），若直接塞進
@@ -2378,35 +3864,6 @@ class SidePanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # ── 頁面切換（放在捲動區外，捲到哪裡都看得到）──
-        tabrow = QWidget()
-        tabrow.setObjectName('sideTabs')
-        tabrow.setStyleSheet(f'QWidget#sideTabs{{background:{C["bg"]};}}')
-        tl = QHBoxLayout(tabrow)
-        tl.setContentsMargins(8, 8, 8, 6)
-        tl.setSpacing(6)
-        tab_style = (
-            f'QPushButton{{background:{C["panel"]};color:{C["dim"]};'
-            f'border:1px solid {C["border"]};border-radius:6px;'
-            f'padding:7px 0px;font-size:13px;font-weight:bold;}}'
-            f'QPushButton:hover{{background:{C["border"]};color:{C["text"]};}}'
-            f'QPushButton:checked{{background:{C["accent"]};color:{C["bg"]};'
-            f'border:1px solid {C["accent"]};}}')
-        self.page_btns = []
-        for i, (name, tip) in enumerate((
-                ('ECG', 'R-peak 偵測與編輯、濾波、時間戳記'),
-                ('SKNA', '皮膚交感神經活性：S3 分解、時間點位、區間分析'))):
-            b = QPushButton(name)
-            b.setCheckable(True)
-            b.setChecked(i == 0)
-            b.setToolTip(tip)
-            b.setStyleSheet(tab_style)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.clicked.connect(lambda _=False, k=i: self.page_requested.emit(k))
-            tl.addWidget(b, 1)
-            self.page_btns.append(b)
-        outer.addWidget(tabrow)
-
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -2414,24 +3871,31 @@ class SidePanel(QWidget):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setObjectName('sideScroll')
         self._scroll.setStyleSheet(
-            f'QScrollArea#sideScroll{{background:{C["bg"]};border:none;}}'
-            f'QScrollBar:vertical{{background:{C["bg"]};width:9px;margin:0;}}'
-            f'QScrollBar::handle:vertical{{background:{C["border"]};'
-            f'border-radius:4px;min-height:24px;}}'
-            f'QScrollBar::handle:vertical:hover{{background:{C["dim"]};}}'
-            f'QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{{height:0;}}'
-            f'QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{{background:none;}}')
+            f'QScrollArea#sideScroll{{background:{C["bg"]};border:none;}}')
         inner = QWidget()
-        # 用 objectName 限定範圍。直接寫 'background:...' 會串到所有子元件，
-        # 把 QGroupBox 的標題樣式一起蓋掉，標題就會被畫到邊框上變得看不清楚。
         inner.setObjectName('sideInner')
-        inner.setStyleSheet(f'QWidget#sideInner{{background:{C["bg"]};}}')
         self._scroll.setWidget(inner)
         outer.addWidget(self._scroll)
+        # 卡片陰影由內容頁自己畫（底色＋每張卡片下方的柔和陰影）
+        CardShadows.install(inner)
+
+        # ── 頁面切換：iOS 分段控制器，放在浮動的毛玻璃標頭上 ──
+        # 標頭浮在捲動區上方，內容往上捲時會從它底下透出模糊（backdrop blur）。
+        self.header = FrostedHeader(self._scroll, self)
+        hl = QHBoxLayout(self.header)
+        hl.setContentsMargins(14, 12, 18, 10)
+        self.seg_page = SegmentedControl(['ECG', 'SKNA'])
+        self.seg_page.setToolTip('ECG：R-peak 偵測與編輯、濾波、時間戳記\n'
+                                 'SKNA：皮膚交感神經活性、S3 分解、時間點位、區間分析')
+        self.seg_page.currentChanged.connect(self.page_requested.emit)
+        hl.addWidget(self.seg_page)
+        self.header.setFixedHeight(54)
+        self.header.raise_()
 
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(8)
+        # 上方留出浮動標頭的高度；右側多留一點給陰影與捲軸
+        lay.setContentsMargins(14, 54 + 2, 18, 18)
+        lay.setSpacing(6)
 
         # ── 檔案資訊 ──
         grp_info = QGroupBox("檔案資訊")
@@ -2521,7 +3985,7 @@ class SidePanel(QWidget):
         # AFib 加總
         div = QFrame()
         div.setFrameShape(QFrame.Shape.HLine)
-        div.setStyleSheet(f'color:{C["border"]};')
+        div.setStyleSheet(f'color:{C["hair"]};')
         ts_lay.addWidget(div)
 
         def _afib_lbl(text):
@@ -2556,8 +4020,10 @@ class SidePanel(QWidget):
         self.lbl_skna_band   = self._kv('帶通', '—')
         self.lbl_skna_env    = self._kv('包絡窗長', '—')
         self.lbl_skna_s3     = self._kv('S3 狀態', '—')
+        self.lbl_skna_xtracks = self._kv('新增軌道', '—')
+        self.lbl_skna_xtracks.setVisible(False)
         for w in [self.lbl_skna_method, self.lbl_skna_src, self.lbl_skna_ecg,
-                  self.lbl_skna_band, self.lbl_skna_env,
+                  self.lbl_skna_band, self.lbl_skna_xtracks, self.lbl_skna_env,
                   self.lbl_skna_s3]:
             sc_lay.addWidget(w)
 
@@ -2605,7 +4071,7 @@ class SidePanel(QWidget):
 
         self.lbl_mark_hint = QLabel('')
         self.lbl_mark_hint.setWordWrap(True)
-        self.lbl_mark_hint.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+        self.lbl_mark_hint.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
         self.lbl_mark_hint.setVisible(False)       # 清單下方的文字說明不顯示
         sm_lay.addWidget(self.lbl_mark_hint)
         lay.addWidget(self.grp_skna_marks)
@@ -2653,7 +4119,7 @@ class SidePanel(QWidget):
 
         self.lbl_skna_hint = QLabel('')
         self.lbl_skna_hint.setWordWrap(True)
-        self.lbl_skna_hint.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+        self.lbl_skna_hint.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
         self.lbl_skna_hint.setVisible(False)       # 清單下方的文字說明不顯示
         si_lay.addWidget(self.lbl_skna_hint)
         lay.addWidget(self.grp_skna_iv)
@@ -2672,8 +4138,7 @@ class SidePanel(QWidget):
         圈選出來的，時間測量拿掉的話就沒辦法確認選到哪裡。
         """
         ecg = (page == 0)
-        for i, b in enumerate(self.page_btns):
-            b.setChecked(i == page)
+        self.seg_page.setCurrentIndex(page, animate=True, emit=False)
         for w in (self.grp_rr, self.grp_ts):
             w.setVisible(ecg)
         # 時間測量在 SKNA 頁用不到了：那邊改用時間點位標記，不是 A→B 測量
@@ -2685,6 +4150,7 @@ class SidePanel(QWidget):
 
     def update_skna_cfg(self, data, cfg: dict, s3_cache=None, s3_valid=False):
         """更新 SKNA 設定摘要。"""
+        self._skna_cfg_ref = dict(cfg) if cfg else None
         if data is None or cfg.get('src_ch') is None:
             for lbl, k in ((self.lbl_skna_method, '演算法'),
                            (self.lbl_skna_src, '來源通道'),
@@ -2722,6 +4188,12 @@ class SidePanel(QWidget):
                                    if is_s3 and cfg.get(k_, 'bpf') == 's3'
                                    and (b_ == 1 or not skna_tracks_differ(cfg)))))
         self._set_kv(self.lbl_skna_env, '包絡窗長', f"{cfg['env_ms']:.0f} ms")
+        # 新增的軌道（軌道 4、5…）
+        xs = [f"軌{b + 1} {skna_band_label(cfg, b).split(' ', 1)[1]}"
+              for b in range(3, skna_band_count(cfg) + 1)]
+        self.lbl_skna_xtracks.setVisible(bool(xs))
+        if xs:
+            self._set_kv(self.lbl_skna_xtracks, '新增軌道', '<br>'.join(xs) + ' Hz')
         if not is_s3:
             txt, col = '未使用', C['dim']
         elif s3_valid and s3_cache:
@@ -2730,9 +4202,8 @@ class SidePanel(QWidget):
             txt, col = f"已分解（{rng}）", C['green']
         else:
             txt, col = '尚未分解 ⚠', C['yellow']
-        self.lbl_skna_s3.setText(
-            f'<span style="color:{C["dim"]}">S3 狀態：</span>'
-            f'<span style="color:{col}; font-weight:bold;">{txt}</span>')
+        self.lbl_skna_s3.setText(self._kv_html(
+            'S3 狀態', f'<span style="color:{col}; font-weight:600;">{txt}</span>'))
 
     def refresh_skna_list(self, rows: list, data=None):
         """更新 SKNA 時間區段清單。"""
@@ -2762,6 +4233,10 @@ class SidePanel(QWidget):
             v2 = a2.get('aSKNA')
             if v2 is not None and np.isfinite(v2):
                 body += f"\nBPF {b2} aSKNA {v2:.3f} {unit}"
+            for ex in res_extras(res, self._skna_cfg_ref or {}):
+                vx = ex['all'].get('aSKNA')
+                if vx is not None and np.isfinite(vx):
+                    body += f"\nBPF {ex['band']} aSKNA {vx:.3f} {unit}"
             na = res.get('nact', {}) if res.get('ok') else {}
             na2 = res.get('nact2', {}) if res.get('ok') else {}
             nv, nv2 = na.get('aSKNA'), na2.get('aSKNA')
@@ -2827,10 +4302,10 @@ class SidePanel(QWidget):
                 '標記模式開啟中 — 在波形上點一下即可新增點位，'
                 '再按一次上方按鈕結束。')
             self.lbl_mark_hint.setStyleSheet(
-                f'color:{C["accent"]};font-size:11px;')
+                f'color:{C["accent"]};font-size:12px;')
             return
 
-        self.lbl_mark_hint.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+        self.lbl_mark_hint.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
         if not marks:
             self.lbl_mark_hint.setText(
                 '按上方按鈕（或 M）後點擊波形新增點位。起點與其後最近的終點'
@@ -2870,16 +4345,24 @@ class SidePanel(QWidget):
         if idx:
             self.skna_delete_requested.emit(idx)
 
+    @staticmethod
+    def _kv_html(key: str, val: str) -> str:
+        # iOS 設定頁的列：左邊灰色標籤、右邊黑色數值靠右
+        return (f'<table width="100%" cellspacing="0" cellpadding="0"><tr>'
+                f'<td style="color:{C["dim"]}; white-space:nowrap; '
+                f'padding-right:12px;">{key}</td>'
+                f'<td align="right" style="color:{C["text"]}">{val}</td>'
+                f'</tr></table>')
+
     def _kv(self, key: str, val: str) -> QLabel:
-        lbl = QLabel(f'<span style="color:{C["dim"]}">{key}：</span>'
-                     f'<span style="color:{C["accent"]}">{val}</span>')
+        lbl = QLabel(self._kv_html(key, val))
         lbl.setTextFormat(Qt.TextFormat.RichText)
         lbl.setWordWrap(True)
+        lbl.setContentsMargins(0, 2, 0, 2)
         return lbl
 
     def _set_kv(self, lbl: QLabel, key: str, val: str):
-        lbl.setText(f'<span style="color:{C["dim"]}">{key}：</span>'
-                    f'<span style="color:{C["accent"]}">{val}</span>')
+        lbl.setText(self._kv_html(key, val))
 
     def update_file_info(self, data):
         name = os.path.basename(data.path)
@@ -3030,10 +4513,6 @@ class SidePanel(QWidget):
 
         from PyQt6.QtWidgets import QMenu
         menu = QMenu(self)
-        menu.setStyleSheet(
-            f'QMenu{{background:{C["panel"]};border:1px solid {C["border"]};'
-            f'color:{C["text"]};font-size:12px;}}'
-            f'QMenu::item:selected{{background:{C["accent"]};color:{C["bg"]};}}')
 
         act_rename = menu.addAction('✏️  修改名稱')
         act_delete = menu.addAction('🗑  刪除')
@@ -3105,7 +4584,7 @@ class TimestampDialog(QDialog):
         else:
             info = f"時間點：{fmt_hms(self.t_start)}"
         lbl = QLabel(info)
-        lbl.setStyleSheet(f'color: {C["accent"]}; font-size: 13px;')
+        lbl.setStyleSheet(f'color: {C["text"]}; font-size: 13px;')
         g_lay.addWidget(lbl)
         lay.addWidget(grp)
 
@@ -3113,11 +4592,7 @@ class TimestampDialog(QDialog):
         lay.addWidget(QLabel('類型標籤：'))
         self.combo_tag = QComboBox()
         self.combo_tag.addItems(['', 'AFib', 'AFib (Baseline)', 'AFib (Apamin)', 'Pacing', 'Tachycardia', 'Bradycardia', 'VF', '其他'])
-        self.combo_tag.setStyleSheet(
-            f'QComboBox{{background:{C["panel"]};color:{C["purple"]};'
-            f'border:1px solid {C["border"]};border-radius:5px;'
-            f'padding:4px 8px;font-size:12px;}}'
-            f'QComboBox::drop-down{{border:none;}}')
+        self.combo_tag.setStyleSheet(f'QComboBox{{color:{C["purple"]};}}')
         self.combo_tag.currentTextChanged.connect(self._on_tag_changed)
         # 預填 tag
         idx = self.combo_tag.findText(self.init_tag)
@@ -3302,11 +4777,7 @@ class ExcelImportDialog(QDialog):
 
         self.list_w = QListWidget()
         self.list_w.setMinimumHeight(280)
-        self.list_w.setStyleSheet(
-            f'QListWidget{{background:{C["panel"]};border:1px solid {C["border"]};'
-            f'border-radius:6px;font-size:11px;}}'
-            f'QListWidget::item{{padding:3px 6px;}}'
-            f'QListWidget::item:selected{{background:{C["accent"]};color:{C["bg"]}}}')
+        self.list_w.setStyleSheet('QListWidget{font-size:12px;}')
 
         for r in self.resolved:
             text = (f"#{r['omap_no']}  {r['abs_str']}"
@@ -3327,7 +4798,7 @@ class ExcelImportDialog(QDialog):
         lay.addWidget(self.list_w)
 
         lbl_note = QLabel('灰色項目（無時間或超出範圍）不會被匯入')
-        lbl_note.setStyleSheet(f'color:{C["dim"]}; font-size:11px;')
+        lbl_note.setStyleSheet(f'color:{C["dim"]}; font-size:12px; font-weight:600;')
         lay.addWidget(lbl_note)
 
         btn_row = QHBoxLayout()
@@ -3404,12 +4875,6 @@ class WaveformWidget(QWidget):
         比較直覺，也不會在切換頁面時跟著消失。
         """
         keys = {0: ('W', 'S'), 1: ('E', 'C')}.get(track, ('', ''))
-        style = (
-            f'QPushButton{{background:{C["panel"]};color:{C["accent"]};'
-            f'border:1px solid {C["border"]};border-radius:4px;'
-            f'padding:0px 6px;font-size:11px;min-height:18px;max-height:20px;}}'
-            f'QPushButton:hover{{background:{C["border"]};color:{C["text"]}}}'
-            f'QPushButton:pressed{{background:{C["accent"]};color:{C["bg"]}}}')
         out = []
         for text, tip, cb in (
                 ('▲', '縱軸放大' + (f' ({keys[0]})' if keys[0] else ''),
@@ -3419,10 +4884,18 @@ class WaveformWidget(QWidget):
                 ('自動', '縱軸自動縮放',
                  lambda _=0, t=track: self.reset_y(t))):
             b = QPushButton(text)
+            b.setObjectName('mini')
             b.setToolTip(tip)
-            b.setStyleSheet(style)
+            if text in ('▲', '▼'):
+                # 圓潤的線條箭頭取代實心三角形
+                b.setText('')
+                b.setIcon(line_icon('chevron.up' if text == '▲' else 'chevron.down',
+                                    'accent', 'on_accent', 14))
+                b.setIconSize(QSize(13, 13))
+                b.setFixedWidth(28)
+            else:
+                b.setMaximumWidth(48)
             b.setFixedHeight(20)
-            b.setMaximumWidth(34 if text == '自動' else 26)
             b.clicked.connect(cb)
             out.append(b)
         return out
@@ -3433,10 +4906,10 @@ class WaveformWidget(QWidget):
         cb.addItems(['Bandpass', 'S3'])
         cb.setMaximumHeight(22)
         cb.setStyleSheet(
-            f'QComboBox{{background:{C["panel"]};color:{C["orange"]};'
-            f'border:1px solid {C["border"]};border-radius:4px;'
-            f'padding:1px 6px;font-size:11px;}}'
-            f'QComboBox::drop-down{{border:none;}}')
+            f'QComboBox{{color:{C["orange"]};border-radius:8px;'
+            f'padding:0px 18px 0px 8px;min-height:18px;font-size:12px;}}'
+            'QComboBox::drop-down{width:18px;}')
+        cb.setMinimumWidth(96)
         cb.setToolTip(f'軌道 {track + 1} 顯示 Bandpass（帶通）或 S3 分解結果。'
                       '選 S3 時若還沒做過 S3 分解，會自動對整個檔案分解。')
         cb.currentIndexChanged.connect(lambda i, t=track: self._on_mode_edit(t, i))
@@ -3447,6 +4920,8 @@ class WaveformWidget(QWidget):
         """S3 是對軌道 2 的來源通道分解的；軌道 3 要同一通道才能顯示 S3。"""
         if band == 1:
             return True
+        if band >= 3:
+            return False          # 新增的軌道一律是傳統帶通
         return skna_band_cfg(self.skna_cfg, 2).get('src_ch') == self.skna_cfg.get('src_ch')
 
     def _track_shows_s3(self, band: int) -> bool:
@@ -3468,51 +4943,52 @@ class WaveformWidget(QWidget):
         h = QHBoxLayout(w)
         h.setContentsMargins(4, 0, 4, 0)
         h.setSpacing(3)
-        style = (f'QDoubleSpinBox{{background:{C["panel"]};color:{C["accent"]};'
-                 f'border:1px solid {C["border"]};border-radius:4px;'
-                 f'padding:0px 2px;font-size:11px;}}'
+        style = (f'QDoubleSpinBox{{color:{C["text"]};border-radius:8px;'
+                 f'padding:0px 2px;min-height:18px;font-size:12px;}}'
                  # 顯示 S3 時帶通欄位與此軌無關、不可修改：整組變灰
-                 f'QDoubleSpinBox:disabled{{color:{C["dim"]};background:{C["bg"]};'
-                 f'border:1px solid {C["border"]};}}')
+                 f'QDoubleSpinBox:disabled{{color:{C["tertiary"]};}}')
         spins = []
         for tip in ('低截止 (Hz)', '高截止 (Hz)'):
             s = QDoubleSpinBox()
             s.setRange(1, 20000); s.setDecimals(0); s.setSingleStep(50)
             s.setKeyboardTracking(False)       # 打完數字（Enter／離開）才套用
             s.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            s.setFixedWidth(52); s.setMaximumHeight(22)
+            s.setFixedWidth(56); s.setMaximumHeight(22)
+            s.setAlignment(Qt.AlignmentFlag.AlignCenter)
             s.setStyleSheet(style)
             s.setToolTip(f'軌道 {track + 1} 帶通{tip}；輸入後按 Enter 套用')
             s.valueChanged.connect(lambda _v, t=track: self._on_band_edit(t))
             spins.append(s)
         dash = QLabel('–'); hz = QLabel('Hz')
         for l_ in (dash, hz):
-            l_.setStyleSheet(f'QLabel{{color:{C["dim"]}; font-size:11px;}}'
-                             f'QLabel:disabled{{color:{C["border"]};}}')
+            l_.setStyleSheet(f'QLabel{{color:{C["dim"]}; font-size:12px;}}'
+                             f'QLabel:disabled{{color:{C["tertiary"]};}}')
         h.addWidget(spins[0]); h.addWidget(dash); h.addWidget(spins[1]); h.addWidget(hz)
         w.setVisible(False)
         return w, spins[0], spins[1]
 
     def _build(self):
         lay = QVBoxLayout(self)
-        # 左、上、右、下留白：避免軌道標題與縱軸標籤貼齊視窗邊緣
-        lay.setContentsMargins(16, 8, 10, 10)
-        lay.setSpacing(4)
+        self._lay = lay
+        self._xtracks = []        # 額外 SKNA 軌道（軌道 4、5…）的元件
+        # 白色大圓角卡片：內距要大於圓角，波形與標題才不會壓到圓角
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(6)
+        make_card(self, R_CARD_LG, 'waveCard')
 
         # ── CH0 header row ──
         hdr0 = QHBoxLayout()
         hdr0.setContentsMargins(0, 2, 0, 0)
         lbl_ch0 = QLabel('軌道 1：')
-        lbl_ch0.setStyleSheet(f'color:{C["dim"]}; font-size:11px;')
+        lbl_ch0.setStyleSheet(f'color:{C["dim"]}; font-size:12px; font-weight:600;')
         hdr0.addWidget(lbl_ch0)
         self.combo_ch0 = QComboBox()
         self.combo_ch0.setMinimumWidth(130)
         self.combo_ch0.setMaximumHeight(22)
         self.combo_ch0.setStyleSheet(
-            f'QComboBox{{background:{C["panel"]};color:{C["accent"]};'
-            f'border:1px solid {C["border"]};border-radius:4px;'
-            f'padding:1px 6px;font-size:11px;}}'
-            f'QComboBox::drop-down{{border:none;}}')
+            'QComboBox{border-radius:8px;padding:0px 18px 0px 8px;'
+            'min-height:18px;font-size:12px;}'
+            'QComboBox::drop-down{width:18px;}')
         self.combo_ch0.currentIndexChanged.connect(self._on_combo_ch0)
         hdr0.addWidget(self.combo_ch0)
         for b in self._y_buttons(0):
@@ -3523,7 +4999,7 @@ class WaveformWidget(QWidget):
         # ── CH0 波形（上軌）──
         self.plot_wave = PlotWidget()
         self.plot_wave.setLabel('left', '')
-        self.plot_wave.showGrid(x=True, y=True, alpha=0.2)
+        self.plot_wave.showGrid(x=True, y=True, alpha=0.12)
         self.plot_wave.setDownsampling(auto=True, mode='peak')
         self.plot_wave.setClipToView(True)
         self.plot_wave.getPlotItem().getAxis('bottom').setStyle(showValues=False)
@@ -3537,7 +5013,7 @@ class WaveformWidget(QWidget):
         hdr1 = QHBoxLayout()
         hdr1.setContentsMargins(0, 2, 0, 0)
         self.lbl_ch1 = QLabel('軌道 2：')
-        self.lbl_ch1.setStyleSheet(f'color:{C["dim"]}; font-size:11px;')
+        self.lbl_ch1.setStyleSheet(f'color:{C["dim"]}; font-size:12px; font-weight:600;')
         hdr1.addWidget(self.lbl_ch1)
         self.combo_ch1 = QComboBox()
         self.combo_ch1.setSizeAdjustPolicy(
@@ -3553,7 +5029,7 @@ class WaveformWidget(QWidget):
         self.band_w2, self.spin_t2_lo, self.spin_t2_hi = self._band_widget(1)
         hdr1.addWidget(self.band_w2)
         self.lbl_a2 = QLabel('')
-        self.lbl_a2.setStyleSheet(f'color:{C["orange"]}; font-size:11px;')
+        self.lbl_a2.setStyleSheet(f'color:{C["orange"]}; font-size:12px; font-weight:600;')
         self.lbl_a2.setToolTip('目前畫面範圍內的 aSKNA')
         self.lbl_a2.setSizePolicy(QSizePolicy.Policy.Ignored,
                                    QSizePolicy.Policy.Preferred)
@@ -3572,7 +5048,7 @@ class WaveformWidget(QWidget):
         self.plot_wave2 = PlotWidget()
         self.plot_wave2.setLabel('left', '')
         self.plot_wave2.setLabel('bottom', '時間 (s)')
-        self.plot_wave2.showGrid(x=True, y=True, alpha=0.2)
+        self.plot_wave2.showGrid(x=True, y=True, alpha=0.12)
         self.plot_wave2.setDownsampling(auto=True, mode='peak')
         self.plot_wave2.scene().sigMouseClicked.connect(self._on_click2)
         self.plot_wave2.getViewBox().setMouseEnabled(x=False, y=False)
@@ -3584,7 +5060,7 @@ class WaveformWidget(QWidget):
         hdr3 = QHBoxLayout()
         hdr3.setContentsMargins(0, 2, 0, 0)
         self.lbl_ch3 = QLabel('軌道 3（SKNA）：')
-        self.lbl_ch3.setStyleSheet(f'color:{C["orange"]}; font-size:11px;')
+        self.lbl_ch3.setStyleSheet(f'color:{C["orange"]}; font-size:12px; font-weight:600;')
         hdr3.addWidget(self.lbl_ch3)
         self.combo_ch3 = QComboBox()
         self.combo_ch3.setSizeAdjustPolicy(
@@ -3602,7 +5078,7 @@ class WaveformWidget(QWidget):
         self.band_w3.setVisible(True)
         hdr3.addWidget(self.band_w3)
         self.lbl_a3 = QLabel('')
-        self.lbl_a3.setStyleSheet(f'color:{C["orange"]}; font-size:11px;')
+        self.lbl_a3.setStyleSheet(f'color:{C["orange"]}; font-size:12px; font-weight:600;')
         self.lbl_a3.setToolTip('目前畫面範圍內的 aSKNA')
         self.lbl_a3.setSizePolicy(QSizePolicy.Policy.Ignored,
                                    QSizePolicy.Policy.Preferred)
@@ -3619,7 +5095,7 @@ class WaveformWidget(QWidget):
         self.plot_wave3 = PlotWidget()
         self.plot_wave3.setLabel('left', '')
         self.plot_wave3.setLabel('bottom', '時間 (s)')
-        self.plot_wave3.showGrid(x=True, y=True, alpha=0.2)
+        self.plot_wave3.showGrid(x=True, y=True, alpha=0.12)
         self.plot_wave3.setDownsampling(auto=True, mode='peak')
         self.plot_wave3.scene().sigMouseClicked.connect(self._on_click3)
         self.plot_wave3.getViewBox().setMouseEnabled(x=False, y=False)
@@ -3631,7 +5107,7 @@ class WaveformWidget(QWidget):
         self.plot_rr = PlotWidget()
         self.plot_rr.setLabel('left', 'RR (ms)')
         self.plot_rr.setLabel('bottom', '時間 (s)')
-        self.plot_rr.showGrid(x=True, y=True, alpha=0.2)
+        self.plot_rr.showGrid(x=True, y=True, alpha=0.12)
         self.plot_rr.setXLink(self.plot_wave)
         self.plot_rr.setMinimumHeight(40)
         lay.addWidget(self.plot_rr, stretch=1)
@@ -3711,7 +5187,11 @@ class WaveformWidget(QWidget):
 
         # 底部 slider
         slider_row = QHBoxLayout()
-        slider_row.addWidget(QLabel('位置：'))
+        slider_row.setContentsMargins(4, 6, 0, 0)
+        slider_row.setSpacing(10)
+        _lp = QLabel('位置')
+        _lp.setStyleSheet(f'color:{C["dim"]}; font-size:12px; font-weight:600;')
+        slider_row.addWidget(_lp)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setMinimum(0)
         self.slider.setMaximum(10000)
@@ -3719,7 +5199,7 @@ class WaveformWidget(QWidget):
         self.slider.valueChanged.connect(self._on_slider)
         slider_row.addWidget(self.slider)
         self.lbl_pos = QLabel('00:00.000')
-        self.lbl_pos.setStyleSheet(f'color:{C["accent"]}; font-size:11px; min-width:80px;')
+        self.lbl_pos.setStyleSheet(f'color:{C["dim"]}; font-size:12px; min-width:84px;')
         slider_row.addWidget(self.lbl_pos)
         lay.addLayout(slider_row)
     # ── 資料載入 ─────────────────────────────────────────────────────────────
@@ -3738,6 +5218,7 @@ class WaveformWidget(QWidget):
         self._y_auto1        = True
         self._y_auto2        = True
         self._populate_combos()
+        self._xt_prev_n = 0
         # 監聽 ViewBox 的 X 範圍變化（鼠標拖曳 / 滾輪縮放）
         self._draw()
 
@@ -3752,6 +5233,180 @@ class WaveformWidget(QWidget):
             combo.blockSignals(False)
         self.combo_ch0.setCurrentIndex(self.ch_idx)
         self.combo_ch1.setCurrentIndex(self.ch_idx2)
+        for xt in self._xtracks:
+            self._fill_ch_combo(xt['combo'])
+
+    def _fill_ch_combo(self, combo):
+        combo.blockSignals(True)
+        combo.clear()
+        if self.data is not None:
+            for i in range(self.data.n_ch):
+                combo.addItem(f'CH{i}: {self.data.ch_names[i]}')
+        combo.blockSignals(False)
+
+    # ── 額外 SKNA 軌道（軌道 4、5…）──────────────────────────────────────
+    def _make_xtrack(self, k: int) -> dict:
+        """建立第 k 個額外軌道（band = k + 3，畫面上是「軌道 k + 4」）。"""
+        band = k + 3
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 2, 0, 0)
+        lbl = QLabel(f'軌道 {band + 1}（SKNA）：')
+        lbl.setStyleSheet(f'color:{C["orange"]}; font-size:12px; font-weight:600;')
+        hdr.addWidget(lbl)
+        combo = QComboBox()
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(10)
+        combo.setMinimumWidth(90)
+        combo.setMaximumHeight(22)
+        combo.setStyleSheet(self.combo_ch0.styleSheet())
+        combo.setToolTip(f'軌道 {band + 1} 的 SKNA 來源通道')
+        self._fill_ch_combo(combo)
+        combo.currentIndexChanged.connect(lambda i, kk=k: self._on_xcombo(kk, i))
+        hdr.addWidget(combo)
+        band_w, lo, hi = self._band_widget(band)
+        band_w.setVisible(True)
+        hdr.addWidget(band_w)
+        lbl_a = QLabel('')
+        lbl_a.setStyleSheet(f'color:{C["orange"]}; font-size:12px; font-weight:600;')
+        lbl_a.setToolTip('目前畫面範圍內的 aSKNA')
+        lbl_a.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_a.setMinimumWidth(0)
+        hdr.addWidget(lbl_a)
+        for b in self._y_buttons(band):
+            hdr.addWidget(b)
+        hdr.addStretch()
+        hdr_w = QWidget()
+        hdr_w.setLayout(hdr)
+        hdr_w.setVisible(False)
+
+        plot = PlotWidget()
+        plot.setLabel('left', '')
+        plot.setLabel('bottom', '時間 (s)')
+        plot.showGrid(x=True, y=True, alpha=0.12)
+        plot.setDownsampling(auto=True, mode='peak')
+        plot.scene().sigMouseClicked.connect(
+            lambda ev, p=plot: self._handle_click(ev, p))
+        plot.getViewBox().setMouseEnabled(x=False, y=False)
+        plot.setVisible(False)
+        plot.setMinimumHeight(60)
+        plot.getPlotItem().getAxis('left').setWidth(62)
+        plot.setAcceptDrops(False)
+        plot.viewport().setAcceptDrops(False)
+        curve = plot.plot([], [], pen=pg.mkPen(C['wave_alt'], width=1.0))
+        env = plot.plot([], [], pen=pg.mkPen(C['orange'], width=1.8))
+        env.setZValue(10)
+        la = InfiniteLine(pos=0, angle=90, pen=pg.mkPen(C['meas_a'] + 'cc', width=1.5))
+        lb = InfiniteLine(pos=0, angle=90, pen=pg.mkPen(C['meas_b'] + 'cc', width=1.5))
+        rg = LinearRegionItem(values=[0, 1], brush=pg.mkBrush(QColor(0, 0, 0, 0)),
+                              movable=False, pen=pg.mkPen(QColor(0, 0, 0, 0)))
+        for it_ in (la, lb, rg):
+            it_.setVisible(False)
+            plot.addItem(it_)
+
+        # 放在 RR 軌（SKNA 頁不顯示）前面，也就是軌道 3 的下方
+        idx = self._lay.indexOf(self.plot_rr)
+        self._lay.insertWidget(idx, hdr_w)
+        self._lay.insertWidget(idx + 1, plot, 2)
+        return {'hdr': hdr_w, 'lbl': lbl, 'combo': combo, 'band_w': band_w,
+                'lo': lo, 'hi': hi, 'lbl_a': lbl_a, 'plot': plot,
+                'curve': curve, 'env': env, 'meas': (la, lb, rg), 'auto': True}
+
+    def _ensure_xtracks(self) -> int:
+        """依 SKNA 設定的額外軌道數建立元件（只增不減，多的隱藏）。"""
+        n = len(skna_extra_tracks(self.skna_cfg))
+        while len(self._xtracks) < n:
+            self._xtracks.append(self._make_xtrack(len(self._xtracks)))
+        return n
+
+    def _ensure_xtracks_count(self) -> int:
+        return len(skna_extra_tracks(self.skna_cfg))
+
+    def _animate_tracks_in(self, tracks):
+        """新增的軌道：從 0 高度以彈簧展開，同時淡入；其他軌道順勢讓出空間。"""
+        from PyQt6.QtCore import QVariantAnimation
+        from PyQt6.QtWidgets import QGraphicsOpacityEffect
+        hs = [h for h in getattr(self, '_xt_heights', []) if h > 0]
+        m = len(hs) + len(tracks)
+        hdr_h = sum(max(20, x['hdr'].sizeHint().height()) + 6 for x in tracks)
+        target = int(max(60, (sum(hs) - hdr_h) / max(1, m))) if hs else 160
+        items = []
+        veils = []
+        for xt in tracks:
+            # 標題列用透明度效果；波形圖（QGraphicsView）套透明度效果會變灰，
+            # 改在上面蓋一層卡片底色的遮罩，遮罩逐漸變透明＝波形淡入
+            eff = QGraphicsOpacityEffect(xt['hdr'])
+            eff.setOpacity(0.0)
+            xt['hdr'].setGraphicsEffect(eff)
+            items.append((xt['hdr'], eff))
+            veil = _FadeVeil(xt['plot'])
+            veils.append(veil)
+            xt['plot'].setMaximumHeight(0)
+            xt['plot'].setMinimumHeight(0)
+            xt['hdr'].setMaximumHeight(0)
+        hdr_full = max(20, tracks[0]['hdr'].sizeHint().height())
+
+        an = QVariantAnimation(self)
+        an.setStartValue(0.0)
+        an.setEndValue(1.0)
+        an.setDuration(620)
+        an.setEasingCurve(spring_curve('smooth'))
+
+        def step(v):
+            v = float(v)
+            for xt in tracks:
+                if not _alive(xt['plot']):
+                    continue
+                xt['plot'].setMaximumHeight(max(0, int(target * v)))
+                xt['hdr'].setMaximumHeight(max(0, int(hdr_full * min(1.0, v * 1.6))))
+            op = max(0.0, min(1.0, (v - 0.15) / 0.85))
+            for w, eff in items:
+                if _alive(eff):
+                    eff.setOpacity(op)
+            for veil in veils:
+                if _alive(veil):
+                    veil.set_alpha(1.0 - op)
+
+        def done():
+            for xt in tracks:
+                if _alive(xt['plot']):
+                    xt['plot'].setMaximumHeight(16777215)
+                    xt['plot'].setMinimumHeight(60)
+                    xt['hdr'].setMaximumHeight(16777215)
+            for w, _eff in items:
+                if _alive(w):
+                    w.setGraphicsEffect(None)     # 動畫結束就拿掉效果，繪圖不受影響
+            for veil in veils:
+                if _alive(veil):
+                    veil.deleteLater()
+        an.valueChanged.connect(step)
+        an.finished.connect(done)
+        self._xt_anim = an
+        an.start()
+
+    def _hide_xtracks(self, start: int = 0):
+        for xt in self._xtracks[start:]:
+            xt['curve'].setData([], [])
+            xt['env'].setData([], [])
+            xt['plot'].setVisible(False)
+            xt['hdr'].setVisible(False)
+
+    def _on_xcombo(self, k: int, idx: int):
+        ex = skna_extra_tracks(self.skna_cfg)
+        if idx < 0 or k >= len(ex) or ex[k]['src_ch'] == idx:
+            return
+        ex[k] = dict(ex[k], src_ch=idx)
+        self.skna_track_edit.emit({'extra_tracks': ex})
+
+    def _band_plot(self, band: int):
+        if band >= 3:
+            return self._xtracks[band - 3]['plot']
+        return self.plot_wave3 if band == 2 else self.plot_wave2
+
+    def _band_lbl_a(self, band: int):
+        if band >= 3:
+            return self._xtracks[band - 3]['lbl_a']
+        return self.lbl_a3 if band == 2 else self.lbl_a2
 
     def _on_combo_ch0(self, idx: int):
         self.ch_idx = idx
@@ -3765,6 +5420,20 @@ class WaveformWidget(QWidget):
             self.skna_track_edit.emit({'src_ch2': idx})
 
     def _on_band_edit(self, track: int):
+        if track >= 3:
+            k = track - 3
+            ex = skna_extra_tracks(self.skna_cfg)
+            if k >= len(ex) or k >= len(self._xtracks):
+                return
+            lo, hi = self._xtracks[k]['lo'].value(), self._xtracks[k]['hi'].value()
+            if lo >= hi:
+                self._sync_skna_headers()
+                return
+            if abs(lo - ex[k]['bp_lo']) < 0.5 and abs(hi - ex[k]['bp_hi']) < 0.5:
+                return
+            ex[k] = dict(ex[k], bp_lo=lo, bp_hi=hi)
+            self.skna_track_edit.emit({'extra_tracks': ex})
+            return
         lo_s, hi_s = ((self.spin_t2_lo, self.spin_t2_hi) if track == 1
                       else (self.spin_t3_lo, self.spin_t3_hi))
         lo, hi = lo_s.value(), hi_s.value()
@@ -3786,6 +5455,16 @@ class WaveformWidget(QWidget):
                  (self.spin_t3_hi, cfg.get('bp_hi2', 1500.0)))
         for s, v in pairs:
             s.blockSignals(True); s.setValue(float(v)); s.blockSignals(False)
+        for k, t_ in enumerate(skna_extra_tracks(cfg)):
+            if k >= len(self._xtracks):
+                break
+            xt = self._xtracks[k]
+            for s_, v_ in ((xt['lo'], t_['bp_lo']), (xt['hi'], t_['bp_hi'])):
+                s_.blockSignals(True); s_.setValue(float(v_)); s_.blockSignals(False)
+            if 0 <= t_['src_ch'] < xt['combo'].count():
+                xt['combo'].blockSignals(True)
+                xt['combo'].setCurrentIndex(t_['src_ch'])
+                xt['combo'].blockSignals(False)
         src2 = skna_band_cfg(cfg, 2).get('src_ch')
         if src2 is not None and 0 <= src2 < self.combo_ch3.count():
             self.combo_ch3.blockSignals(True)
@@ -4029,11 +5708,46 @@ class WaveformWidget(QWidget):
             self.hdr3_widget.setVisible(True)
             self.plot_rr.setVisible(False)
             self.plot_wave2.getPlotItem().showAxis('bottom', False)
+
+            # ── 新增的 SKNA 軌道（軌道 4、5…），排在軌道 3 下方 ──
+            prev_n = getattr(self, '_xt_prev_n', 0)
+            # 新軌道出現前，先記下現有軌道的高度，用來估算新軌道最後的高度
+            if self._ensure_xtracks_count() > prev_n:
+                self._xt_heights = [p.height() for p in
+                                    (self.plot_wave, self.plot_wave2, self.plot_wave3)
+                                    if p.isVisible()] + \
+                    [x['plot'].height() for x in self._xtracks[:prev_n]]
+            n_x = self._ensure_xtracks()
+            new_tracks = []
+            for k in range(n_x):
+                xt = self._xtracks[k]
+                if k >= prev_n and not xt['plot'].isVisible():
+                    new_tracks.append(xt)
+                tx, yx, envx = self._draw_skna_track(t0, t1, MAX, band=k + 3)
+                vbx = xt['plot'].getViewBox()
+                vbx.blockSignals(True)
+                vbx.enableAutoRange(axis=vbx.XAxis, enable=False)
+                vbx.setRange(xRange=actual_vr[0], padding=0)
+                vbx.blockSignals(False)
+                xt['curve'].setData(tx, yx)
+                xt['env'].setData(*envx)
+                if xt['auto']:
+                    self._auto_y_range(xt['plot'], yx, symmetric=True)
+                xt['plot'].setVisible(True)
+                xt['hdr'].setVisible(True)
+                # 時間軸只畫在最下面那一軌
+                xt['plot'].getPlotItem().showAxis('bottom', k == n_x - 1)
+            self._hide_xtracks(n_x)
+            self._xt_prev_n = n_x
+            if new_tracks:
+                self._animate_tracks_in(new_tracks)
+            self.plot_wave3.getPlotItem().showAxis('bottom', n_x == 0)
         else:
             self._curve_wave3.setData([], [])
             self._curve_skna_env3.setData([], [])
             self.plot_wave3.setVisible(False)
             self.hdr3_widget.setVisible(False)
+            self._hide_xtracks()
             self.plot_rr.setVisible(True)
             self.plot_wave2.getPlotItem().showAxis('bottom', True)
 
@@ -4062,7 +5776,7 @@ class WaveformWidget(QWidget):
             src = self.skna_cfg['src_ch']
             self.lbl_ch1.setText('軌道 2（SKNA）：')
             self.lbl_ch1.setStyleSheet(
-                f'color:{C["orange"]}; font-size:11px;')
+                f'color:{C["orange"]}; font-size:12px; font-weight:600;')
             if 0 <= src < self.combo_ch1.count():
                 self.combo_ch1.blockSignals(True)
                 self.combo_ch1.setCurrentIndex(src)
@@ -4074,7 +5788,7 @@ class WaveformWidget(QWidget):
             self._sync_skna_headers()
         else:
             self.lbl_ch1.setText('軌道 2：')
-            self.lbl_ch1.setStyleSheet(f'color:{C["dim"]}; font-size:11px;')
+            self.lbl_ch1.setStyleSheet(f'color:{C["dim"]}; font-size:12px; font-weight:600;')
             # 進 SKNA 模式時把選單暫時指到 SKNA 來源通道，離開時要指回
             # 使用者原本選的那個（ch_idx2 全程沒被改過）
             if (0 <= self.ch_idx2 < self.combo_ch1.count()
@@ -4095,6 +5809,7 @@ class WaveformWidget(QWidget):
             plots.append(self.plot_wave2)
         if self.plot_wave3.isVisible():
             plots.append(self.plot_wave3)
+        plots += [xt['plot'] for xt in self._xtracks if xt['plot'].isVisible()]
         return plots
 
     def _draw_skna_track(self, t0: float, t1: float, max_pts: int, band: int = 1):
@@ -4111,7 +5826,7 @@ class WaveformWidget(QWidget):
         等間隔取樣，否則 500–1500 Hz 的訊號會混疊、振幅看起來比實際小。
         """
         cfg = skna_band_cfg(self.skna_cfg, band)
-        plot = self.plot_wave3 if band == 2 else self.plot_wave2
+        plot = self._band_plot(band)
         ch  = cfg['src_ch']
         fs  = self.data.fs_of(ch)
         scale, unit = unit_to_uv(self.data.ch_units[ch])
@@ -4136,8 +5851,7 @@ class WaveformWidget(QWidget):
         band_txt = 'S3 輸出（未帶通）' if use_s3 else f'{lo:.0f}–{hi:.0f} Hz'
         # 視窗 aSKNA 每次平移都會變，放在標題列的 QLabel；縱軸標題只在
         # 通道／帶通改變時才需要重設（setLabel 會讓整條座標軸重繪，很貴）
-        (self.lbl_a3 if band == 2 else self.lbl_a2).setText(
-            f'視窗 aSKNA {a_win:.3f} {unit}')
+        self._band_lbl_a(band).setText(f'視窗 aSKNA {a_win:.3f} {unit}')
         label = (f'SKNA [{tag}]　CH{ch}: {self.data.ch_names[ch]}　'
                  f'{band_txt}　({unit})')
         if self._track_shows_s3(band) and self.s3_sna is None:
@@ -4283,7 +5997,7 @@ class WaveformWidget(QWidget):
             (self._line_a, self._line_b, self._region_meas),
             (self._line_a2, self._line_b2, self._region_meas2),
             (self._line_a3, self._line_b3, self._region_meas3),
-        ]:
+        ] + [xt['meas'] for xt in self._xtracks]:
             if show_a:
                 line_a.setPos(self.measure_pts[0])
                 line_a.setVisible(True)
@@ -4427,12 +6141,19 @@ class WaveformWidget(QWidget):
             self._y_auto0 = False
         elif ch == 1:
             self._y_auto1 = False
-        else:
+        elif ch == 2:
             self._y_auto2 = False
-        plot = {0: self.plot_wave, 1: self.plot_wave2}.get(ch, self.plot_wave3)
+        elif ch - 3 < len(self._xtracks):
+            self._xtracks[ch - 3]['auto'] = False
+        if ch >= 3:
+            if ch - 3 >= len(self._xtracks):
+                return
+            plot = self._xtracks[ch - 3]['plot']
+        else:
+            plot = {0: self.plot_wave, 1: self.plot_wave2}.get(ch, self.plot_wave3)
         vr = plot.viewRange()
         y_min, y_max = vr[1]
-        skna_track = (ch == 2 or (ch == 1 and self.skna_enabled
+        skna_track = (ch >= 2 or (ch == 1 and self.skna_enabled
                                   and self.skna_cfg.get('src_ch') is not None))
         if skna_track:
             # SKNA 軌道以 0 為中心縮放。以「目前畫面中心」縮放的話，自動範圍
@@ -4452,8 +6173,10 @@ class WaveformWidget(QWidget):
             self._y_auto0 = True
         elif ch == 1:
             self._y_auto1 = True
-        else:
+        elif ch == 2:
             self._y_auto2 = True
+        elif ch - 3 < len(self._xtracks):
+            self._xtracks[ch - 3]['auto'] = True
         self._draw()
 
     @staticmethod
@@ -4799,55 +6522,88 @@ class DropZone(QWidget):
         super().__init__()
         self.setAcceptDrops(True)
         self.setMinimumSize(500, 360)
+        self._drag = False
+        self._glow = 0.0
+        self._glow_anim = None
         self._build()
 
     def _build(self):
-        lay = QVBoxLayout(self)
+        # 視窗底色上置中一張白色大圓角卡片（起始畫面＝一張歡迎卡）
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(40, 40, 40, 40)
+        outer.addStretch(1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.card = card = QWidget()
+        make_card(card, 24, 'dropCard')
+        card.setFixedWidth(520)
+        row.addWidget(card)
+        row.addStretch(1)
+        outer.addLayout(row)
+        outer.addStretch(1)
+        CardShadows.install(self)
+        self.setProperty('shadowPassPaint', True)
+
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(48, 44, 48, 40)
+        lay.setSpacing(0)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        icon = QLabel('🫀')
+        # 圖示：圓角方塊裡的「心臟＋心電波」線條圖示
+        icon = QLabel()
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setStyleSheet('font-size: 72px;')
-        lay.addWidget(icon)
+        icon.setFixedSize(84, 84)
+        icon.setPixmap(line_icon_pixmap('heart.waveform', 'red', 48, 1.5))
+        icon.setStyleSheet(
+            f'background:{C["fill"]};border-radius:22px;')
+        lay.addWidget(icon, alignment=Qt.AlignmentFlag.AlignCenter)
+        lay.addSpacing(22)
 
-        title = QLabel('ECG Analyzer V5')
+        title = QLabel('ECG Analyzer')
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title.setStyleSheet(
-            f'color: {C["accent"]}; font-size: 28px; font-weight: bold; '
-            + ('font-family: "Microsoft JhengHei UI", "Microsoft JhengHei", "Segoe UI";'
-               if _IS_WIN else
-               'font-family: "SF Pro Display", "Helvetica Neue", "Segoe UI", "Microsoft JhengHei";'))
+        title.setFont(tight_font(self.font(), 30, QFont.Weight.Bold, -0.8))
+        title.setStyleSheet(f'color: {C["text"]}; font-size: 30px; font-weight: 700;')
         lay.addWidget(title)
+        lay.addSpacing(4)
 
-        sub = QLabel('拖放 .abf / .edf / .acq 檔案到這裡，或點擊開啟')
+        ver = QLabel('V6 · SKNA')
+        ver.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ver.setFont(tight_font(self.font(), 13, QFont.Weight.Medium, -0.1))
+        ver.setStyleSheet(f'color: {C["dim"]}; font-size: 13px; font-weight: 500;')
+        lay.addWidget(ver)
+        lay.addSpacing(18)
+
+        sub = QLabel('將 .abf / .edf / .acq 檔案拖放到這裡')
         sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sub.setStyleSheet(f'color: {C["dim"]}; font-size: 14px; margin: 8px;')
+        sub.setFont(tight_font(self.font(), 15, QFont.Weight.Normal, -0.2))
+        sub.setStyleSheet(f'color: {C["dim"]}; font-size: 15px;')
         lay.addWidget(sub)
+        lay.addSpacing(26)
 
-        self.btn_open = btn = QPushButton('  📂  選擇檔案')
-        btn.setFixedSize(200, 44)
-        self._btn_style = (
-            f'QPushButton {{ background: {C["accent"]}; color: {C["bg"]}; '
-            f'font-size: 14px; font-weight: bold; border-radius: 8px; }}'
-            f'QPushButton:hover {{ background: #79b8ff; }}'
-            f'QPushButton:disabled {{ background: {C["border"]}; '
-            f'color: {C["dim"]}; }}')
-        btn.setStyleSheet(self._btn_style)
+        self.btn_open = btn = QPushButton('選擇檔案…')
+        btn.setObjectName('hero')
+        btn.setIcon(line_icon('folder', 'on_accent', 'on_accent', 18))
+        btn.setIconSize(QSize(18, 18))
+        btn.setFixedHeight(44)
+        btn.setMinimumWidth(200)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.clicked.connect(self._open_dialog)
         lay.addWidget(btn, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self.lbl_busy = QLabel('')
         self.lbl_busy.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_busy.setStyleSheet(
-            f'color: {C["accent"]}; font-size: 13px; margin-top: 10px;')
+            f'color: {C["dim"]}; font-size: 13px; margin-top: 14px;')
         self.lbl_busy.setVisible(False)
         lay.addWidget(self.lbl_busy)
+        lay.addSpacing(26)
 
-        note = QLabel('支援格式：.abf (Axon Binary Format)  ·  .edf (European Data Format)'
-                      '  ·  .acq (BIOPAC AcqKnowledge)\n'
+        note = QLabel('.abf（Axon Binary Format） · .edf（European Data Format） · '
+                      '.acq（BIOPAC AcqKnowledge）\n'
                       '取樣率不限，自動偵測通道數；各通道可有不同取樣率')
         note.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        note.setStyleSheet(f'color: {C["dim"]}; font-size: 11px; margin-top: 16px;')
+        note.setWordWrap(True)
+        note.setStyleSheet(f'color: {C["tertiary"]}; font-size: 12px;')
         lay.addWidget(note)
 
     def set_busy(self, on: bool, name: str = ''):
@@ -4856,8 +6612,44 @@ class DropZone(QWidget):
         self.setAcceptDrops(not on)
         self.lbl_busy.setVisible(bool(on))
         if on:
-            self.lbl_busy.setText(f'⏳ 正在讀取 {name} …')
+            self.lbl_busy.setText(f'正在讀取 {name} …')
         self.repaint()
+
+    # ── 拖放時：卡片外圈出現強調色的虛線框，以彈簧淡入 ──
+    def _set_glow(self, v):
+        self._glow = float(v)
+        self.update()
+
+    def _animate_glow(self, on: bool):
+        from PyQt6.QtCore import QVariantAnimation
+        if self._glow_anim is not None:
+            self._glow_anim.stop()
+        an = QVariantAnimation(self)
+        an.setStartValue(self._glow)
+        an.setEndValue(1.0 if on else 0.0)
+        an.setDuration(420 if on else 200)
+        an.setEasingCurve(spring_curve('smooth'))
+        an.valueChanged.connect(self._set_glow)
+        self._glow_anim = an
+        an.start()
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        if self._glow <= 0.01:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        g = self.card.geometry()
+        grow = 8 + 6 * (1.0 - min(1.0, self._glow))
+        r = QRectF(g).adjusted(-grow, -grow, grow, grow)
+        fill = qcolor('accent', 0.06 * min(1.0, self._glow))
+        p.setBrush(fill)
+        pen = QPen(qcolor('accent', 0.55 * min(1.0, self._glow)), 2)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        pen.setDashPattern([4, 4])
+        p.setPen(pen)
+        p.drawRoundedRect(r, 30, 30)
+        p.end()
 
     def _is_supported(self, path: str) -> bool:
         return path.lower().endswith(SUPPORTED_EXTS)
@@ -4867,14 +6659,13 @@ class DropZone(QWidget):
             urls = e.mimeData().urls()
             if any(self._is_supported(u.toLocalFile()) for u in urls):
                 e.acceptProposedAction()
-                self.setStyleSheet(
-                    f'background: {C["panel"]}; border: 2px dashed {C["accent"]};')
+                self._animate_glow(True)
 
     def dragLeaveEvent(self, e):
-        self.setStyleSheet('')
+        self._animate_glow(False)
 
     def dropEvent(self, e: QDropEvent):
-        self.setStyleSheet('')
+        self._animate_glow(False)
         for url in e.mimeData().urls():
             path = url.toLocalFile()
             if self._is_supported(path):
@@ -4899,29 +6690,7 @@ class FilterSettingsDialog(QDialog):
         self.setModal(True)
         self.setFixedWidth(340)
 
-        base_style = (
-            f'background:{C["bg"]};color:{C["text"]};'
-            f'font-size:12px;'
-        )
-        self.setStyleSheet(
-            f'QDialog{{{base_style}}}'
-            f'QGroupBox{{color:{C["accent"]};border:1px solid {C["border"]};'
-            f'border-radius:6px;margin-top:{group_title_margin(13, _UI_FONT_FAMILIES)}px;'
-            f'padding:{group_title_margin(13, _UI_FONT_FAMILIES) - 4}px 10px 8px 10px;}}'
-            f'QGroupBox::title{{subcontrol-origin:margin;left:10px;'
-            f'padding:0 4px;color:{C["accent"]};font-weight:bold;}}'
-            f'QRadioButton{{color:{C["text"]};spacing:6px;}}'
-            f'QRadioButton::indicator{{width:14px;height:14px;}}'
-            f'QCheckBox{{color:{C["text"]};spacing:6px;}}'
-            f'QLabel{{color:{C["text"]};font-size:12px;}}'
-            f'QDoubleSpinBox{{background:{C["panel"]};color:{C["text"]};'
-            f'border:1px solid {C["border"]};border-radius:4px;padding:2px 6px;}}'
-            f'QPushButton{{background:{C["panel"]};color:{C["accent"]};'
-            f'border:1px solid {C["border"]};border-radius:5px;'
-            f'padding:5px 18px;font-size:12px;}}'
-            f'QPushButton:hover{{background:{C["border"]};color:{C["text"]}}}'
-            f'QPushButton:pressed{{background:{C["accent"]};color:{C["bg"]}}}'
-        )
+        self.setStyleSheet(_dialog_style())
 
         lay = QVBoxLayout(self)
         lay.setSpacing(12)
@@ -4949,8 +6718,11 @@ class FilterSettingsDialog(QDialog):
             self.rb_notch_60.setChecked(True)
         else:
             self.rb_notch_off.setChecked(True)
-        for rb in (self.rb_notch_off, self.rb_notch_50, self.rb_notch_60):
-            notch_row.addWidget(rb)
+        # iOS 分段控制器（單選鈕仍是狀態來源，只是不顯示）
+        self.seg_notch = segmented_from_radios(
+            [self.rb_notch_off, self.rb_notch_50, self.rb_notch_60])
+        self.seg_notch.setMinimumWidth(240)
+        notch_row.addWidget(self.seg_notch)
         notch_row.addStretch()
         lay.addWidget(grp_notch)
 
@@ -4968,11 +6740,7 @@ class FilterSettingsDialog(QDialog):
         self.chk_bp.setChecked(bp_enabled)
         bp_lay.addWidget(self.chk_bp)
 
-        spin_style = (
-            f'QDoubleSpinBox{{background:{C["panel"]};color:{C["text"]};'
-            f'border:1px solid {C["border"]};border-radius:4px;'
-            f'padding:2px 6px;min-width:80px;}}'
-        )
+        spin_style = 'QDoubleSpinBox{min-width:80px;}'
 
         row_lo = QHBoxLayout()
         lbl_lo = QLabel('Low cutoff (Hz):')
@@ -5688,34 +7456,10 @@ def group_title_margin(px: int | None = None, families=None) -> int:
 
 
 def _dialog_style() -> str:
+    """對話框樣式：外觀已統一由全域 Apple 風格樣式表提供，這裡只保留底色。"""
     global _DLG_STYLE_CACHE
     if _DLG_STYLE_CACHE is None:
-        _mt = group_title_margin(13, _UI_FONT_FAMILIES)
-        _DLG_STYLE_CACHE = (
-            f'QDialog{{background:{C["bg"]};color:{C["text"]};font-size:12px;}}'
-            f'QGroupBox{{color:{C["accent"]};border:1px solid {C["border"]};'
-            f'border-radius:6px;margin-top:{_mt}px;'
-            f'padding:{_mt - 4}px 10px 8px 10px;}}'
-            f'QGroupBox::title{{subcontrol-origin:margin;left:10px;padding:0 4px;'
-            f'color:{C["accent"]};font-weight:bold;}}'
-            f'QLabel{{color:{C["text"]};font-size:12px;}}'
-            f'QCheckBox{{color:{C["text"]};spacing:6px;}}'
-            f'QRadioButton{{color:{C["text"]};spacing:6px;}}'
-            f'QComboBox,QSpinBox,QDoubleSpinBox,QLineEdit{{background:{C["panel"]};'
-            f'color:{C["text"]};border:1px solid {C["border"]};border-radius:4px;'
-            f'padding:3px 6px;}}'
-            f'QComboBox::drop-down{{border:none;}}'
-            f'QPushButton{{background:{C["panel"]};color:{C["accent"]};'
-            f'border:1px solid {C["border"]};border-radius:5px;padding:5px 14px;}}'
-            f'QPushButton:hover{{background:{C["border"]};color:{C["text"]}}}'
-            f'QPushButton:pressed{{background:{C["accent"]};color:{C["bg"]}}}'
-            f'QPushButton:disabled{{color:{C["dim"]};}}'
-            f'QTableWidget{{background:{C["panel"]};color:{C["text"]};'
-            f'gridline-color:{C["border"]};border:1px solid {C["border"]};'
-            f'selection-background-color:{C["accent"]};selection-color:{C["bg"]};}}'
-            f'QHeaderView::section{{background:{C["bg"]};color:{C["accent"]};'
-            f'border:1px solid {C["border"]};padding:4px;font-size:11px;}}'
-        )
+        _DLG_STYLE_CACHE = f'QDialog{{background:{C["bg"]};}}'
     return _DLG_STYLE_CACHE
 
 
@@ -5760,6 +7504,7 @@ class SknaSettingsDialog(QDialog):
         self.combo_src = QComboBox()
         self.combo_src2 = QComboBox()
         self.combo_ecg = QComboBox()
+        self._ch_labels = []
         self._sat = getattr(self.data, '_defect_report', None)
         if self._sat is None:
             self._sat = channel_defect_report(self.data)
@@ -5777,6 +7522,7 @@ class SknaSettingsDialog(QDialog):
             self.combo_src.addItem(label)
             self.combo_src2.addItem(label)
             self.combo_ecg.addItem(label)
+            self._ch_labels.append(label)
         self.combo_src.setCurrentIndex(self._cfg.get('src_ch') or 0)
         s2 = self._cfg.get('src_ch2')
         self.combo_src2.setCurrentIndex(
@@ -5843,16 +7589,16 @@ class SknaSettingsDialog(QDialog):
             if self._s3_state == 'ready':
                 self.lbl_s3_state.setText('✓ 這個檔案已經分解過，套用後會直接顯示 S3 結果。')
                 self.lbl_s3_state.setStyleSheet(
-                    f'color:{C["green"]};font-size:11px;'
-                    f'border:1px solid {C["border"]};border-radius:4px;padding:5px 7px;')
+                    f'color:{C["green"]};font-size:12px;'
+                    f'border:none;border-radius:10px;padding:7px 10px;background:{C["fill"]};')
             else:
                 self.lbl_s3_state.setText(
                     '⚠ 這個檔案還沒分解過。S3 必須先對整個檔案跑一次分解，'
                     '之後畫面與區間統計才會用 S3 的結果；在那之前顯示的仍是'
                     '傳統帶通。按「套用」後會問你要不要現在執行。')
                 self.lbl_s3_state.setStyleSheet(
-                    f'color:{C["yellow"]};font-size:11px;'
-                    f'border:1px solid {C["border"]};border-radius:4px;padding:5px 7px;')
+                    f'color:{C["yellow"]};font-size:12px;'
+                    f'border:none;border-radius:10px;padding:7px 10px;background:{C["fill"]};')
         self.rb_s3.toggled.connect(_sync_s3)
         _sync_s3()
         lay.addWidget(grp_m)
@@ -5909,14 +7655,53 @@ class SknaSettingsDialog(QDialog):
         row_f = QHBoxLayout()
         self.spin_ord = QSpinBox(); self.spin_ord.setRange(2, 8)
         self.spin_ord.setValue(int(self._cfg.get('order', 4)))
-        row_f.addWidget(QLabel('階數（兩軌共用）')); row_f.addWidget(self.spin_ord)
+        row_f.addWidget(QLabel('階數（所有軌道共用）')); row_f.addWidget(self.spin_ord)
         row_f.addStretch()
         v.addLayout(row_f)
 
         self.lbl_hint = WrapLabel('')
-        self.lbl_hint.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+        self.lbl_hint.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
         v.addWidget(self.lbl_hint)
         lay.addWidget(grp_bp)
+
+        # ── 額外 SKNA 軌道（軌道 4、5…）──
+        grp_x = HelpGroupBox(
+            '新增 SKNA 軌道',
+            'SKNA 頁預設有三個軌道：軌道 1（ECG）、軌道 2 與軌道 3（兩組 SKNA 帶通）。'
+            '需要同時比較更多通道或頻帶時，可以在這裡新增軌道 4、5…，'
+            f'軌道總數上限 {SKNA_MAX_TRACKS} 個（最多新增 {SKNA_MAX_EXTRA_TRACKS} 個）。\n\n'
+            '每個新增的軌道有自己的來源通道與帶通，顯示在 SKNA 頁軌道 3 的下方，'
+            '也可以直接在該軌道的標題列修改。階數、包絡窗長、工頻陷波與'
+            'Nerveact 相容模式沿用上方的共用設定。\n\n'
+            '區間分析、Artifact 判讀與匯出的 Excel 會把所有軌道一起計算：'
+            '每個軌道各有 BPF aSKNA / iSKNA / RMS / Peak / SD 欄位'
+            '（開啟 Nerveact 相容模式時另有 Nerveact 欄位），'
+            '總表也會列出每個軌道的統計。\n\n'
+            '新增的軌道一律是傳統帶通（BPF）；S3 只用於軌道 2 的來源通道。')
+        vx = QVBoxLayout(grp_x)
+        vx.setSpacing(8)
+        self._xhost = QWidget()
+        self._xgrid = QGridLayout(self._xhost)
+        self._xgrid.setContentsMargins(0, 0, 0, 0)
+        self._xgrid.setHorizontalSpacing(8)
+        self._xgrid.setVerticalSpacing(6)
+        vx.addWidget(self._xhost)
+        self.lbl_x_empty = QLabel('目前沒有新增的軌道（使用預設的軌道 2、軌道 3）。')
+        self.lbl_x_empty.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
+        vx.addWidget(self.lbl_x_empty)
+        xb_row = QHBoxLayout()
+        self.btn_x_add = QPushButton('＋ 新增 SKNA 軌道')
+        self.btn_x_add.setToolTip('新增一個 SKNA 軌道（預設與軌道 2 相同的來源通道、500–1000 Hz）')
+        self.btn_x_add.setAutoDefault(False)
+        self.btn_x_add.clicked.connect(lambda: self._add_xrow(None, relayout=True))
+        xb_row.addWidget(self.btn_x_add)
+        xb_row.addStretch()
+        vx.addLayout(xb_row)
+        self._xrows = []
+        for t_ in skna_extra_tracks(self._cfg):
+            self._add_xrow(t_, relayout=False)
+        self._relayout_x()
+        lay.addWidget(grp_x)
 
         grp_na = HelpGroupBox(
             'Nerveact 相容模式',
@@ -6103,13 +7888,86 @@ class SknaSettingsDialog(QDialog):
         if unit != 'µV':
             msgs.append('⚠ 無法辨識的單位，數值不做換算，直接沿用原單位。')
         self.lbl_hint.setText('  '.join(msgs))
-        self.lbl_hint.setStyleSheet(f'color:{C["yellow"]};font-size:11px;')
+        self.lbl_hint.setStyleSheet(f'color:{C["yellow"]};font-size:12px;')
         self.lbl_hint.setVisible(bool(msgs))
         self._sync_preset()
+
+    # ── 額外 SKNA 軌道 ──
+    def _add_xrow(self, t=None, relayout: bool = True):
+        if len(self._xrows) >= SKNA_MAX_EXTRA_TRACKS:
+            return
+        if t is None:
+            t = {'src_ch': self.combo_src.currentIndex(),
+                 'bp_lo': 500.0, 'bp_hi': 1000.0}
+        cb = QComboBox()
+        cb.addItems(self._ch_labels)
+        cb.setCurrentIndex(max(0, min(cb.count() - 1, int(t.get('src_ch') or 0))))
+        lo = QDoubleSpinBox(); hi = QDoubleSpinBox()
+        for sp_, v_ in ((lo, t.get('bp_lo', 500.0)), (hi, t.get('bp_hi', 1000.0))):
+            sp_.setRange(1, 20000); sp_.setDecimals(0); sp_.setSingleStep(50)
+            sp_.setValue(float(v_))
+            sp_.setMinimumWidth(86)
+        lbl = QLabel('')
+        lbl.setStyleSheet(f'color:{C["text"]};font-weight:600;')
+        btn = QPushButton('移除')
+        btn.setObjectName('btn_danger')
+        btn.setAutoDefault(False)
+        row = {'lbl': lbl, 'combo': cb, 'lo': lo, 'hi': hi, 'btn': btn}
+        btn.clicked.connect(lambda _=False, r=row: self._remove_xrow(r))
+        self._xrows.append(row)
+        if relayout:
+            self._relayout_x()
+
+    def _remove_xrow(self, row):
+        if row in self._xrows:
+            self._xrows.remove(row)
+            for w in ('lbl', 'combo', 'lo', 'hi', 'btn'):
+                row[w].setParent(None)
+                row[w].deleteLater()
+            self._relayout_x()
+
+    def _relayout_x(self):
+        g = self._xgrid
+        while g.count():
+            it = g.takeAt(0)
+            w = it.widget()
+            if w is not None and getattr(w, '_xhead', False):
+                w.deleteLater()
+        if self._xrows:
+            for c_, txt in enumerate(('', '來源通道', '低截止 (Hz)', '高截止 (Hz)', '')):
+                if txt:
+                    h_ = QLabel(txt)
+                    h_._xhead = True
+                    h_.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
+                    g.addWidget(h_, 0, c_)
+        for k, r in enumerate(self._xrows, 1):
+            r['lbl'].setText(f'軌道 {k + 3}')
+            g.addWidget(r['lbl'], k, 0)
+            g.addWidget(r['combo'], k, 1)
+            g.addWidget(r['lo'], k, 2)
+            g.addWidget(r['hi'], k, 3)
+            g.addWidget(r['btn'], k, 4)
+        g.setColumnStretch(1, 1)
+        self._xhost.setVisible(bool(self._xrows))
+        self.lbl_x_empty.setVisible(not self._xrows)
+        self.btn_x_add.setEnabled(len(self._xrows) < SKNA_MAX_EXTRA_TRACKS)
+        self.btn_x_add.setText('＋ 新增 SKNA 軌道' if len(self._xrows) < SKNA_MAX_EXTRA_TRACKS
+                               else f'已達上限（共 {SKNA_MAX_TRACKS} 個軌道）')
+
+    def _extra_tracks(self) -> list:
+        out = []
+        for r in self._xrows:
+            lo, hi = sorted((r['lo'].value(), r['hi'].value()))
+            if hi - lo < 1:
+                hi = lo + 1
+            out.append({'src_ch': r['combo'].currentIndex(),
+                        'bp_lo': float(lo), 'bp_hi': float(hi)})
+        return out
 
     def get_settings(self) -> dict:
         cfg = dict(self._cfg)
         cfg.update({
+            'extra_tracks':  self._extra_tracks(),
             'src_ch':        self.combo_src.currentIndex(),
             'src_ch2':       self.combo_src2.currentIndex(),
             'ecg_ch':        self.combo_ecg.currentIndex(),
@@ -6161,10 +8019,10 @@ class IntervalInputDialog(QDialog):
         lay.addLayout(g)
 
         hint = QLabel(f'檔案總長度：{fmt_hms(duration)}（{duration:.1f} 秒）')
-        hint.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+        hint.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
         lay.addWidget(hint)
         self.lbl_err = QLabel('')
-        self.lbl_err.setStyleSheet(f'color:{C["red"]};font-size:11px;')
+        self.lbl_err.setStyleSheet(f'color:{C["red"]};font-size:12px;')
         lay.addWidget(self.lbl_err)
 
         btn = QHBoxLayout(); btn.addStretch()
@@ -6212,7 +8070,7 @@ class MarkPointDialog(QDialog):
         head = QLabel(f'時間：<b>{fmt_hms(t)}</b>'
                       + (f'　（{abs_t}）' if abs_t else ''))
         head.setTextFormat(Qt.TextFormat.RichText)
-        head.setStyleSheet(f'color:{C["accent"]};font-size:13px;')
+        head.setStyleSheet(f'color:{C["text"]};font-size:14px;font-weight:600;')
         lay.addWidget(head)
 
         g = QGridLayout()
@@ -6231,8 +8089,9 @@ class MarkPointDialog(QDialog):
         grp.addButton(self.rb_start, 0)
         grp.addButton(self.rb_end, 1)
         (self.rb_end if kind == 'end' else self.rb_start).setChecked(True)
-        krow.addWidget(self.rb_start)
-        krow.addWidget(self.rb_end)
+        self.seg_kind = segmented_from_radios([self.rb_start, self.rb_end])
+        self.seg_kind.setFixedWidth(200)
+        krow.addWidget(self.seg_kind)
         krow.addStretch()
         g.addLayout(krow, 1, 1)
         lay.addLayout(g)
@@ -6241,11 +8100,11 @@ class MarkPointDialog(QDialog):
             '同名的「起點」與其後最近的「終點」會自動配對成一個分析區間，'
             'SKNA 指標會自動算好，也會出現在區間分析與 Excel 匯出裡。')
         note.setWordWrap(True)
-        note.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+        note.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
         lay.addWidget(note)
 
         self.lbl_err = QLabel('')
-        self.lbl_err.setStyleSheet(f'color:{C["red"]};font-size:11px;')
+        self.lbl_err.setStyleSheet(f'color:{C["red"]};font-size:12px;')
         lay.addWidget(self.lbl_err)
 
         btn = QHBoxLayout()
@@ -6401,7 +8260,7 @@ class AutoWindowDialog(QDialog):
         rs.addWidget(self.ed_start); rs.addWidget(self.combo_pt_start, 1)
         vr.addLayout(rs, 4, 1, 1, 2)
         self.lbl_start_note = QLabel('')
-        self.lbl_start_note.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+        self.lbl_start_note.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
         vr.addWidget(self.lbl_start_note, 5, 1, 1, 2)
         self.lbl_end = QLabel('終點：')
         vr.addWidget(self.lbl_end, 6, 0)
@@ -6429,8 +8288,8 @@ class AutoWindowDialog(QDialog):
 
         self.lbl_prev = WrapLabel('')
         self.lbl_prev.setStyleSheet(
-            f'color:{C["accent"]};font-size:12px;border:1px solid {C["border"]};'
-            f'border-radius:4px;padding:6px 8px;background:{C["panel"]};')
+            f'color:{C["text"]};font-size:12px;border:none;'
+            f'border-radius:10px;padding:8px 12px;background:{C["fill"]};')
         lay.addWidget(self.lbl_prev)
 
         btn = QHBoxLayout(); btn.addStretch()
@@ -6579,8 +8438,8 @@ class AutoWindowDialog(QDialog):
         if err:
             self.lbl_prev.setText('⚠ ' + err)
             self.lbl_prev.setStyleSheet(
-                f'color:{C["yellow"]};font-size:12px;border:1px solid {C["border"]};'
-                f'border-radius:4px;padding:6px 8px;background:{C["panel"]};')
+                f'color:{C["yellow"]};font-size:12px;border:none;'
+                f'border-radius:10px;padding:8px 12px;background:{C["fill"]};')
             return
         a, b = wins[0][0], wins[-1][1]
         win, step = self.spin_win.value(), self.spin_step.value()
@@ -6596,8 +8455,8 @@ class AutoWindowDialog(QDialog):
             txt += '\n⚠ 段數很多，計算會花一些時間（可隨時取消）。'
         self.lbl_prev.setText(txt)
         self.lbl_prev.setStyleSheet(
-            f'color:{C["accent"]};font-size:12px;border:1px solid {C["border"]};'
-            f'border-radius:4px;padding:6px 8px;background:{C["panel"]};')
+            f'color:{C["text"]};font-size:12px;border:none;'
+            f'border-radius:10px;padding:8px 12px;background:{C["fill"]};')
 
     def _on_ok(self):
         if not self._windows:
@@ -6685,8 +8544,9 @@ class ArtifactReviewDialog(QDialog):
         lay.setContentsMargins(14, 12, 14, 12)
         top = QHBoxLayout(); top.setSpacing(6)
         self.lbl_pos = QLabel('')
-        self.lbl_pos.setStyleSheet(f'color:{C["accent"]};font-size:15px;font-weight:bold;')
-        top.addWidget(self.lbl_pos)
+        self.lbl_pos.setWordWrap(True)
+        self.lbl_pos.setStyleSheet(f'color:{C["text"]};font-size:17px;font-weight:600;')
+        top.addWidget(self.lbl_pos, 1)
         top.addStretch()
         top.addWidget(HelpBadge(
             '逐段檢視 SKNA 波形（軌道上顯示 Bandpass 或 S3 都可以），每段預設為「保留」，'
@@ -6720,27 +8580,38 @@ class ArtifactReviewDialog(QDialog):
             b.clicked.connect(fn)
             return b
 
-        r1 = QHBoxLayout(); r1.setSpacing(6)
-        r1.addWidget(btn('◀ 上一段', '←', lambda: self.goto(self.i - 1)))
+        # 直式排列：視窗窄而高，放在右側欄上方，不會擋到波形軌道
+        lay.addSpacing(4)
         self.b_keep = btn('✓ 保留  (K)', 'K 或空白鍵', lambda: self.judge('keep'))
         self.b_art = btn('✗ Artifact  (A)', 'A 或 X', lambda: self.judge('artifact'),
                          'btn_danger')
-        r1.addWidget(self.b_keep); r1.addWidget(self.b_art)
-        r1.addWidget(btn('下一段 ▶', '→', lambda: self.goto(self.i + 1)))
+        for b_ in (self.b_keep, self.b_art):
+            b_.setMinimumHeight(36)
+            lay.addWidget(b_)
+
+        r1 = QHBoxLayout(); r1.setSpacing(6)
+        b_prev = btn('上一段', '←', lambda: self.goto(self.i - 1))
+        b_prev.setIcon(line_icon('chevron.left', 'accent', 'on_accent', 14))
+        b_next = btn('下一段', '→', lambda: self.goto(self.i + 1))
+        b_next.setIcon(line_icon('chevron.right', 'accent', 'on_accent', 14))
+        b_next.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        r1.addWidget(b_prev, 1); r1.addWidget(b_next, 1)
         lay.addLayout(r1)
 
-        r2 = QHBoxLayout(); r2.setSpacing(6)
         self.chk_auto = QCheckBox('判讀後自動跳到下一段')
         self.chk_auto.setChecked(True)
         self.chk_auto.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        r2.addWidget(self.chk_auto)
-        r2.addStretch()
-        r2.addWidget(btn('完成', 'Esc', self.close))
-        lay.addLayout(r2)
+        lay.addSpacing(2)
+        lay.addWidget(self.chk_auto)
 
         self.lbl_count = QLabel('')
-        self.lbl_count.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+        self.lbl_count.setWordWrap(True)
+        self.lbl_count.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
         lay.addWidget(self.lbl_count)
+        lay.addStretch(1)
+        b_done = btn('完成', 'Esc', self.close, 'btn_primary')
+        b_done.setMinimumHeight(32)
+        lay.addWidget(b_done)
 
         K = Qt.Key
         self._keymap = {
@@ -6752,7 +8623,8 @@ class ArtifactReviewDialog(QDialog):
             K.Key_Right: lambda: self.goto(self.i + 1),
         }
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(240)
+        self.setMaximumWidth(340)
 
     # 這個視窗是主視窗的 Tool 子視窗，主視窗的快捷鍵（K＝SKNA 開關、
     # R、P…）在這裡也會生效。先在 ShortcutOverride 階段把判讀用的按鍵
@@ -6822,11 +8694,16 @@ class ArtifactReviewDialog(QDialog):
         a2 = res.get('all2', {}) if res.get('ok') else {}
         na2 = res.get('nact2', {}) if res.get('ok') else {}
         unit = res.get('unit', 'µV')
-        self.lbl_pos.setText(f'第 {self.i + 1} / {n} 段　｜　{r.get("label", "")}')
+        self.lbl_pos.setText(f'第 {self.i + 1} / {n} 段<br>'
+                             f'<span style="font-size:13px;font-weight:500;'
+                             f'color:{C["dim"]}">{r.get("label", "")}</span>')
         self.lbl_time.setText(f"{fmt_hms(r['t0'])} → {fmt_hms(r['t1'])}"
                               f"（{r['t1'] - r['t0']:.1f} s）")
         parts = []
-        for m_, b_ in ((a, res.get('band1', '')), (a2, res.get('band2', ''))):
+        bands = [(a, res.get('band1', '')), (a2, res.get('band2', ''))]
+        bands += [(ex['all'], ex['band'])
+                  for ex in res_extras(res, self.mw.skna_cfg)]
+        for m_, b_ in bands:
             if m_.get('aSKNA') is not None:
                 parts.append(f"BPF {b_} aSKNA {m_['aSKNA']:.3f} {unit}")
         s3_ = res.get('s3', {}) if res.get('ok') else {}
@@ -6839,7 +8716,7 @@ class ArtifactReviewDialog(QDialog):
         flags = res.get('flags', [])
         if flags:
             parts.append('⚠ ' + '、'.join(flags))
-        self.lbl_vals.setText('　'.join(parts) or '（尚未計算）')
+        self.lbl_vals.setText('\n'.join(parts) or '（尚未計算）')
         st = self._state(self.i)
         col = C['red'] if st == 'artifact' else C['green']
         self.lbl_state.setText(
@@ -6848,6 +8725,7 @@ class ArtifactReviewDialog(QDialog):
             f'{JUDGE_LABEL[st]}</span>')
         n_art = sum(1 for k in range(n) if self._state(k) == 'artifact')
         self.lbl_count.setText(f"保留 {n - n_art}　Artifact {n_art}　（共 {n} 段）")
+        self.adjustSize()
 
     def _finish(self):
         """判讀結束的清理。按「完成」、視窗關閉鈕或 Esc 都會走到這裡；
@@ -6857,6 +8735,7 @@ class ArtifactReviewDialog(QDialog):
         self._finished = True
         self.mw._review_cur = None
         self.mw.review_dlg = None
+        self.mw._dim_side(False)
         # 紅色 Artifact 標記與橘色框只在判讀時顯示，結束後全部清掉
         self.mw._update_review_overlay()
         # 從「SKNA 區間分析」進來時那個視窗先收起來，判讀完再叫回來
@@ -6889,15 +8768,15 @@ class SknaIntervalDialog(QDialog):
                 _, u = unit_to_uv(d.ch_units[cfg['src_ch']])
             except Exception:
                 pass
-        b1, b2 = skna_band_label(cfg, 1), skna_band_label(cfg, 2)
-        return ['標籤', '起始', '結束', '時長 (s)', 'HR (bpm)', '心跳數',
-                f'BPF {b1}\naSKNA ({u})', f'BPF {b1}\niSKNA ({u}·s)',
-                f'BPF {b2}\naSKNA ({u})', f'BPF {b2}\niSKNA ({u}·s)',
-                f'S3 aSKNA\n({u})', f'S3 iSKNA\n({u}·s)',
-                f'S3 RMS\n({u})', f'S3 Peak\n({u})',
-                f'Nerveact {b1}\naSKNA ({u})', f'Nerveact {b1}\niSKNA ({u}·s)',
-                f'Nerveact {b2}\naSKNA ({u})', f'Nerveact {b2}\niSKNA ({u}·s)',
-                '無效訊號 (%)', '品質', '判讀']
+        bands = [skna_band_label(cfg, b) for b in range(1, skna_band_count(cfg) + 1)]
+        cols = ['標籤', '起始', '結束', '時長 (s)', 'HR (bpm)', '心跳數']
+        for b_ in bands:
+            cols += [f'BPF {b_}\naSKNA ({u})', f'BPF {b_}\niSKNA ({u}·s)']
+        cols += [f'S3 aSKNA\n({u})', f'S3 iSKNA\n({u}·s)',
+                 f'S3 RMS\n({u})', f'S3 Peak\n({u})']
+        for b_ in bands:
+            cols += [f'Nerveact {b_}\naSKNA ({u})', f'Nerveact {b_}\niSKNA ({u}·s)']
+        return cols + ['無效訊號 (%)', '品質', '判讀']
 
     def __init__(self, parent, main_window):
         super().__init__(parent)
@@ -6925,8 +8804,8 @@ class SknaIntervalDialog(QDialog):
         self.lbl_cfg = QLabel('')
         self.lbl_cfg.setWordWrap(True)
         self.lbl_cfg.setStyleSheet(
-            f'color:{C["dim"]};font-size:11px;border:1px solid {C["border"]};'
-            f'border-radius:4px;padding:6px 8px;background:{C["panel"]};')
+            f'color:{C["dim"]};font-size:12px;border:none;'
+            f'border-radius:10px;padding:8px 12px;background:{C["fill"]};')
         lay.addWidget(self.lbl_cfg)
 
         row1 = QHBoxLayout(); row1.setSpacing(6)
@@ -7010,10 +8889,7 @@ class SknaIntervalDialog(QDialog):
         b_xl = QPushButton('匯出並開啟 Excel')
         b_xl.setToolTip('直接產生結果並用 Excel 開啟，不先問存檔位置。\n'
                         '產生的是暫存檔，要保留請在 Excel 裡「另存新檔」。')
-        b_xl.setStyleSheet(
-            f'QPushButton{{background:{C["accent"]};color:{C["bg"]};'
-            f'border:none;border-radius:5px;padding:6px 20px;font-weight:bold;}}'
-            f'QPushButton:hover{{background:#79c0ff;}}')
+        b_xl.setObjectName('btn_primary')
         b_xl.clicked.connect(self._export)
         row2.addWidget(b_xl)
         b_close = QPushButton('關閉'); b_close.clicked.connect(self.close)
@@ -7021,7 +8897,7 @@ class SknaIntervalDialog(QDialog):
         lay.addLayout(row2)
 
         self.lbl_status = QLabel('尚未加入任何區間。')
-        self.lbl_status.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+        self.lbl_status.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
         lay.addWidget(self.lbl_status)
 
 
@@ -7043,7 +8919,10 @@ class SknaIntervalDialog(QDialog):
         _, unit = unit_to_uv(d.ch_units[src])
         txt = (f"來源 CH{src}: {d.ch_names[src]} ({fs:,.0f} Hz)　|　"
                f"ECG 參考 CH{ecg}: {d.ch_names[ecg]}　|　"
-               f"帶通 軌道2 {lo:.0f}–{hi:.0f}／軌道3 {skna_band_label(cfg, 2)} Hz"
+               f"帶通 軌道2 {lo:.0f}–{hi:.0f}／軌道3 {skna_band_label(cfg, 2)}"
+               + ''.join(f"／軌道{b + 1} {skna_band_label(cfg, b).split(' ', 1)[1]}"
+                         for b in range(3, skna_band_count(cfg) + 1))
+               + " Hz"
                f" ({cfg['order']} 階)　|　"
                f"包絡 {cfg['env_ms']:.0f} ms　|　單位 {unit}")
         c3 = self.mw.s3_cache
@@ -7208,7 +9087,7 @@ class SknaIntervalDialog(QDialog):
         if not self.rows:
             self.refresh_header()
             return
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        _set_wait_cursor()
         try:
             for i in range(len(self.rows)):
                 self._compute_row(i)
@@ -7226,7 +9105,9 @@ class SknaIntervalDialog(QDialog):
     def _rebuild_table(self):
         self.mw._sync_skna_side()
         self.table.blockSignals(True)
-        self.table.setHorizontalHeaderLabels(self._col_labels())
+        _labels = self._col_labels()
+        self.table.setColumnCount(len(_labels))      # 軌道數會變，欄數跟著變
+        self.table.setHorizontalHeaderLabels(_labels)
         self.table.setRowCount(len(self.rows))
         d = self.mw.ecg_data
         for i, r in enumerate(self.rows):
@@ -7249,10 +9130,21 @@ class SknaIntervalDialog(QDialog):
                 str(res.get('n_beat', 0)),
                 self._fmt(a.get('aSKNA')), self._fmt(a.get('iSKNA'), 2),
                 self._fmt(a2.get('aSKNA')), self._fmt(a2.get('iSKNA'), 2),
+            ]
+            exs = res_extras(res, self.mw.skna_cfg)
+            for ex in exs:
+                vals += [self._fmt(ex['all'].get('aSKNA')),
+                         self._fmt(ex['all'].get('iSKNA'), 2)]
+            vals += [
                 self._fmt(s3.get('aSKNA')), self._fmt(s3.get('iSKNA'), 2),
                 self._fmt(s3.get('RMS')), self._fmt(s3.get('peak')),
                 self._fmt(na.get('aSKNA')), self._fmt(na.get('iSKNA'), 2),
                 self._fmt(na2.get('aSKNA')), self._fmt(na2.get('iSKNA'), 2),
+            ]
+            for ex in exs:
+                vals += [self._fmt(ex['nact'].get('aSKNA')),
+                         self._fmt(ex['nact'].get('iSKNA'), 2)]
+            vals += [
                 self._fmt(res.get('bad_pct'), 1),
                 ('✓' if not flags else '⚠ ' + '、'.join(flags)),
                 JUDGE_LABEL.get(r.get('judge'), '保留'),
@@ -7282,7 +9174,7 @@ class SknaIntervalDialog(QDialog):
             msg += f'　⚠ {n_flag} 個區間有品質警示，建議先回波形確認。'
         self.lbl_status.setText(msg)
         # 匯出時會把這行改成黃色警告，重建表格時要還原
-        self.lbl_status.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+        self.lbl_status.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
 
     # ── 複製 ─────────────────────────────────────────────────────────────
 
@@ -7320,7 +9212,7 @@ class SknaIntervalDialog(QDialog):
         blk = self._selected_block()
         if blk is None:
             self.lbl_status.setText('請先選取要複製的儲存格（可拖曳框選）。')
-            self.lbl_status.setStyleSheet(f'color:{C["yellow"]};font-size:11px;')
+            self.lbl_status.setStyleSheet(f'color:{C["yellow"]};font-size:12px;')
             return
         rows, cols, text = blk
         if with_header:
@@ -7333,14 +9225,14 @@ class SknaIntervalDialog(QDialog):
             f'已複製 {len(rows)} 列 × {len(cols)} 欄'
             + ('（含欄位標題）' if with_header else '')
             + ' — 可直接貼到 Excel。')
-        self.lbl_status.setStyleSheet(f'color:{C["green"]};font-size:11px;')
+        self.lbl_status.setStyleSheet(f'color:{C["green"]};font-size:12px;')
 
     def _copy_rows(self):
         """把選取範圍涵蓋到的整列複製起來（含所有欄位）。"""
         idx = self.table.selectedIndexes()
         if not idx:
             self.lbl_status.setText('請先選取至少一列。')
-            self.lbl_status.setStyleSheet(f'color:{C["yellow"]};font-size:11px;')
+            self.lbl_status.setStyleSheet(f'color:{C["yellow"]};font-size:12px;')
             return
         rows = sorted({i.row() for i in idx})
         labels = self._col_labels()
@@ -7353,15 +9245,10 @@ class SknaIntervalDialog(QDialog):
         QApplication.clipboard().setText('\n'.join(lines))
         self.lbl_status.setText(
             f'已複製 {len(rows)} 整列（含欄位標題）— 可直接貼到 Excel。')
-        self.lbl_status.setStyleSheet(f'color:{C["green"]};font-size:11px;')
+        self.lbl_status.setStyleSheet(f'color:{C["green"]};font-size:12px;')
 
     def _table_menu(self, pos):
         menu = QMenu(self.table)
-        menu.setStyleSheet(
-            f'QMenu{{background:{C["panel"]};border:1px solid {C["border"]};'
-            f'color:{C["text"]};padding:4px;}}'
-            f'QMenu::item{{padding:5px 22px;}}'
-            f'QMenu::item:selected{{background:{C["accent"]};color:{C["bg"]};}}')
         has = bool(self.table.selectedIndexes())
         a1 = menu.addAction('複製選取的儲存格\t⌘C')
         a2 = menu.addAction('複製選取的儲存格（含欄位標題）')
@@ -7463,11 +9350,11 @@ class SknaIntervalDialog(QDialog):
                 f'已用 Excel 開啟暫存檔 {os.path.basename(path)} — '
                 f'⚠ 這是暫存檔，要保留請在 Excel 裡「另存新檔」')
             self.lbl_status.setStyleSheet(
-                f'color:{C["yellow"]};font-size:11px;')
+                f'color:{C["yellow"]};font-size:12px;')
         else:
             # 開不起來（沒裝 Excel 之類）就至少把檔案位置講清楚
             self.lbl_status.setText(f'已產生暫存檔：{path}（無法自動開啟：{err}）')
-            self.lbl_status.setStyleSheet(f'color:{C["yellow"]};font-size:11px;')
+            self.lbl_status.setStyleSheet(f'color:{C["yellow"]};font-size:12px;')
             QMessageBox.information(
                 self, '已產生檔案',
                 f'無法自動開啟（{err}）。\n檔案在：\n{path}')
@@ -7487,7 +9374,7 @@ class SknaIntervalDialog(QDialog):
         if not self._write_xlsx(path):
             return
         self.lbl_status.setText(f'已匯出：{path}')
-        self.lbl_status.setStyleSheet(f'color:{C["green"]};font-size:11px;')
+        self.lbl_status.setStyleSheet(f'color:{C["green"]};font-size:12px;')
 
     def _check_rows(self) -> bool:
         if not self.rows:
@@ -7519,6 +9406,17 @@ def export_skna_xlsx(path: str, data, cfg: dict, rows: list, s3_info=None):
         warn = ((warn + '；') if warn else '') + '軌道 3：' + warn2
     b1, b2 = skna_band_label(cfg, 1), skna_band_label(cfg, 2)
     _, unit = unit_to_uv(data.ch_units[src])
+    # 額外新增的軌道（軌道 4、5…）
+    xbands = []
+    for band in range(3, skna_band_count(cfg) + 1):
+        cx = skna_band_cfg(cfg, band)
+        lox, hix, warnx = skna_effective_band(data.fs_of(cx['src_ch']),
+                                              cx['bp_lo'], cx['bp_hi'])
+        xbands.append({'band': band, 'label': skna_band_label(cfg, band),
+                       'range': skna_band_label(cfg, band).split(' ', 1)[1],
+                       'src_ch': cx['src_ch'], 'lo': lox, 'hi': hix})
+        if warnx:
+            warn = ((warn + '；') if warn else '') + f'軌道 {band + 1}：' + warnx
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -7533,6 +9431,14 @@ def export_skna_xlsx(path: str, data, cfg: dict, rows: list, s3_info=None):
         (f'BPF {b2} aSKNA ({unit})', 17), (f'BPF {b2} iSKNA ({unit}·s)', 18),
         (f'BPF {b2} RMS ({unit})', 15), (f'BPF {b2} Peak ({unit})', 16),
         (f'BPF {b2} SD ({unit})', 15),
+    ]
+    for xb in xbands:
+        bx = xb['label']
+        headers += [
+            (f'BPF {bx} aSKNA ({unit})', 19), (f'BPF {bx} iSKNA ({unit}·s)', 20),
+            (f'BPF {bx} RMS ({unit})', 17), (f'BPF {bx} Peak ({unit})', 18),
+            (f'BPF {bx} SD ({unit})', 17)]
+    headers += [
         (f'S3 aSKNA ({unit})', 15), (f'S3 iSKNA ({unit}·s)', 16),
         (f'S3 RMS ({unit})', 13), (f'S3 Peak ({unit})', 14),
         (f'S3 SD ({unit})', 13),
@@ -7540,6 +9446,12 @@ def export_skna_xlsx(path: str, data, cfg: dict, rows: list, s3_info=None):
         (f'Nerveact {b1} iSKNA ({unit}·s)', 19),
         (f'Nerveact {b2} aSKNA ({unit})', 18),
         (f'Nerveact {b2} iSKNA ({unit}·s)', 19),
+    ]
+    for xb in xbands:
+        bx = xb['label']
+        headers += [(f'Nerveact {bx} aSKNA ({unit})', 20),
+                    (f'Nerveact {bx} iSKNA ({unit}·s)', 21)]
+    headers += [
         ('無效訊號 (%)', 12), ('R-peak 來源', 28), ('品質警示', 24),
         ('判讀', 10),
     ]
@@ -7587,10 +9499,21 @@ def export_skna_xlsx(path: str, data, cfg: dict, rows: list, s3_info=None):
             num(a.get('RMS')), num(a.get('peak')), num(a.get('SD')),
             num(a2.get('aSKNA')), num(a2.get('iSKNA')),
             num(a2.get('RMS')), num(a2.get('peak')), num(a2.get('SD')),
+        ]
+        exs = res_extras(res, cfg)
+        for ex in exs:
+            m_ = ex['all']
+            vals += [num(m_.get('aSKNA')), num(m_.get('iSKNA')),
+                     num(m_.get('RMS')), num(m_.get('peak')), num(m_.get('SD'))]
+        vals += [
             num(s3.get('aSKNA')), num(s3.get('iSKNA')),
             num(s3.get('RMS')), num(s3.get('peak')), num(s3.get('SD')),
             num(na.get('aSKNA')), num(na.get('iSKNA')),
             num(na2.get('aSKNA')), num(na2.get('iSKNA')),
+        ]
+        for ex in exs:
+            vals += [num(ex['nact'].get('aSKNA')), num(ex['nact'].get('iSKNA'))]
+        vals += [
             num(res.get('bad_pct')),
             r.get('src', ''),
             ('、'.join(flags) if flags else ''),
@@ -7627,6 +9550,11 @@ def export_skna_xlsx(path: str, data, cfg: dict, rows: list, s3_info=None):
         ('SKNA 來源通道（軌道 3）',
          (lambda s2_: f"CH{s2_}: {data.ch_names[s2_]}")(
              skna_band_cfg(cfg, 2)['src_ch'])),
+    ] + [
+        (f"SKNA 來源通道（軌道 {xb['band'] + 1}）",
+         f"CH{xb['src_ch']}: {data.ch_names[xb['src_ch']]}")
+        for xb in xbands
+    ] + [
         ('來源通道取樣率 (Hz)', fs),
         ('來源通道原始單位', data.ch_units[src]),
         ('輸出單位', unit),
@@ -7635,8 +9563,13 @@ def export_skna_xlsx(path: str, data, cfg: dict, rows: list, s3_info=None):
         ('ECG 參考取樣率 (Hz)', data.fs_of(cfg['ecg_ch'])),
         ('', ''),
         ('■ 訊號處理', ''),
-        ('帶通設定 (Hz)', f"軌道 2：{b1}；軌道 3：{b2}"),
-        ('帶通實際生效 (Hz)', f"軌道 2：{lo:.0f} – {hi:.0f}；軌道 3：{lo2:.0f} – {hi2:.0f}"),
+        ('SKNA 軌道數', f"{2 + len(xbands)}（軌道 2、軌道 3"
+                        + ''.join(f"、軌道 {xb['band'] + 1}" for xb in xbands) + '）'),
+        ('帶通設定 (Hz)', f"軌道 2：{b1}；軌道 3：{b2}"
+                       + ''.join(f"；軌道 {xb['band'] + 1}：{xb['range']}" for xb in xbands)),
+        ('帶通實際生效 (Hz)', f"軌道 2：{lo:.0f} – {hi:.0f}；軌道 3：{lo2:.0f} – {hi2:.0f}"
+                          + ''.join(f"；軌道 {xb['band'] + 1}：{xb['lo']:.0f} – {xb['hi']:.0f}"
+                                    for xb in xbands)),
         ('濾波器',
          f"Butterworth {cfg['order']} 階，SOS 形式，零相位 (sosfiltfilt)"),
         ('整流方式', '全波整流 |rSNA|'),
@@ -7761,8 +9694,10 @@ def _add_judge_summary(wb, ws, headers, n_rows: int, unit: str, cfg: dict):
     q = "'SKNA Intervals'!"
     sm['A1'] = 'SKNA 總表（人工 Artifact 判讀）'
     sm['A1'].font = Font(bold=True, size=13, color='1F3864')
-    sm['A2'] = (f"帶通：軌道 2 {skna_band_label(cfg, 1)} Hz、軌道 3 {skna_band_label(cfg, 2)} Hz。"
-                '判讀套用到 BPF、S3 與 Nerveact 相容欄位（S3 欄位需先執行 S3 分解才有數值）；'
+    sm['A2'] = (f"帶通：軌道 2 {skna_band_label(cfg, 1)} Hz、軌道 3 {skna_band_label(cfg, 2)} Hz"
+                + ''.join(f"、軌道 {b + 1} {skna_band_label(cfg, b).split(' ', 1)[1]} Hz"
+                          for b in range(3, skna_band_count(cfg) + 1)) + '。'
+                + '判讀套用到 BPF、S3 與 Nerveact 相容欄位（S3 欄位需先執行 S3 分解才有數值）；'
                 '在 SKNA Intervals 的「判讀」欄修改後，本頁自動重算。')
     jr = f'{q}${jcol}$2:${jcol}${last}'
     cnt = [('區間總數', f'=COUNTA({q}$A$2:$A${last})'),
@@ -7806,7 +9741,7 @@ def _add_judge_summary(wb, ws, headers, n_rows: int, unit: str, cfg: dict):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('ECG Analyzer V5')
+        self.setWindowTitle('ECG Analyzer V6')
         self.resize(1280, 780)
         # 允許視窗（連同裡面的 3 個波形圖＋底部 slider）縮到比較小的
         # 筆電螢幕也能完整顯示，避免因為子元件的最小尺寸加總起來太高，
@@ -7894,8 +9829,13 @@ class MainWindow(QMainWindow):
         main_lay.setContentsMargins(0, 0, 0, 0)
         main_lay.setSpacing(0)
         main_col.addWidget(body, 1)
+        # 底色＋卡片陰影由 body 統一繪製；波形卡片四周留白
+        main_lay.setContentsMargins(16, 14, 0, 0)
+        CardShadows.install(body)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(6)
+        splitter.setChildrenCollapsible(False)
 
         # 波形區
         self.waveform = WaveformWidget()
@@ -7904,7 +9844,11 @@ class MainWindow(QMainWindow):
         self.waveform.peaks_edited.connect(self._on_peaks_edited)
         self.waveform.mark_clicked.connect(self._on_mark_clicked)
         self.waveform.skna_track_edit.connect(self._on_skna_track_edit)
-        splitter.addWidget(self.waveform)
+        wave_host = QWidget()
+        wh = QVBoxLayout(wave_host)
+        wh.setContentsMargins(0, 0, 4, 18)
+        wh.addWidget(self.waveform)
+        splitter.addWidget(wave_host)
 
         # 側邊面板
         self.side = SidePanel()
@@ -7937,8 +9881,18 @@ class MainWindow(QMainWindow):
     def _build_toolbar(self):
         tb = self.addToolBar('主工具列')
         tb.setMovable(False)
-        tb.setIconSize(QSize(16, 16))
+        tb.setIconSize(QSize(17, 17))
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.toolbar = tb
+        # 每個動作配一個圓潤的線條圖示（類 SF Symbols）
+        icon_of = {
+            '開啟': 'folder', '放大': 'zoom.in', '縮小': 'zoom.out', '重設': 'reset',
+            '測量': 'ruler', '偵測 R-peaks': 'waveform', '編輯 R-peak': 'pencil',
+            '清除 R-peak': 'trash', '疊心電成分': 'layers', '截圖': 'camera',
+            '前往時間點': 'clock', '說明': 'help',
+            '濾波...': 'slider', '匯入實驗記錄': 'import',
+            'SKNA 區間分析...': 'chart',
+        }
 
         # 依頁面顯示的工具列項目。QToolBar.addWidget/addAction 回傳的 QAction
         # 就是控制可見性的把手，收集起來之後統一切換。
@@ -7954,6 +9908,8 @@ class MainWindow(QMainWindow):
         def act(text, tip, cb, shortcut=None, checkable=False):
             a = QAction(text, self)
             a.setToolTip(tip)
+            if text in icon_of:
+                a.setIcon(line_icon(icon_of[text]))
             if checkable:
                 a.setCheckable(True)
                 a.toggled.connect(cb)
@@ -7965,24 +9921,28 @@ class MainWindow(QMainWindow):
             _reg(a)
             return a
 
+        # 工具列上的按鈕：跟工具列動作一樣是透明膠囊、深色文字＋線條圖示
         btn_style = (
-            f'QPushButton{{background:{C["panel"]};color:{C["accent"]};'
-            f'border:1px solid {C["border"]};border-radius:5px;padding:5px 10px;}}'
-            f'QPushButton:hover{{background:{C["border"]};color:{C["text"]}}}'
-            f'QPushButton:pressed{{background:{C["accent"]};color:{C["bg"]}}}')
+            f'QPushButton{{background:transparent;color:{C["text"]};'
+            f'padding:5px 12px;font-weight:400;}}'
+            f'QPushButton:hover{{background:{C["fill"]};}}'
+            f'QPushButton:pressed{{background:{C["fill2"]};}}')
         self._btn_style = btn_style
 
         def push(text, tip, cb):
             b = QPushButton(text)
             b.setToolTip(tip)
             b.setStyleSheet(btn_style)
+            if text in icon_of:
+                b.setIcon(line_icon(icon_of[text]))
+                b.setIconSize(QSize(17, 17))
             b.clicked.connect(cb)
             _reg(tb.addWidget(b))
             return b
 
         def label(txt, color=None):
             lb = QLabel(txt)
-            lb.setStyleSheet(f'color:{color or C["dim"]};font-size:11px;')
+            lb.setStyleSheet(f'color:{color or C["dim"]};font-size:12px;')
             _reg(tb.addWidget(lb))
             return lb
 
@@ -8006,14 +9966,19 @@ class MainWindow(QMainWindow):
         self._key_pan_timer = QTimer()
         self._key_pan_timer.setInterval(80)
 
-        btn_prev = QPushButton('◀ 往前')
+        btn_prev = QPushButton('往前')
+        btn_prev.setIcon(line_icon('chevron.left'))
+        btn_prev.setIconSize(QSize(15, 15))
         btn_prev.setToolTip('往前平移，按住持續移動 (←)')
         btn_prev.setStyleSheet(btn_style)
         btn_prev.pressed.connect(lambda: self._start_pan(-1))
         btn_prev.released.connect(self._stop_pan)
         tb.addWidget(btn_prev)
 
-        btn_next = QPushButton('往後 ▶')
+        btn_next = QPushButton('往後')
+        btn_next.setIcon(line_icon('chevron.right'))
+        btn_next.setIconSize(QSize(15, 15))
+        btn_next.setLayoutDirection(Qt.LayoutDirection.RightToLeft)   # 箭頭在右
         btn_next.setToolTip('往後平移，按住持續移動 (→)')
         btn_next.setStyleSheet(btn_style)
         btn_next.pressed.connect(lambda: self._start_pan(+1))
@@ -8126,7 +10091,7 @@ class MainWindow(QMainWindow):
         self.status.addWidget(self.lbl_status)
 
         self.lbl_mode = QLabel()
-        self.lbl_mode.setStyleSheet(f'color:{C["yellow"]}; font-weight:bold;')
+        self.lbl_mode.setStyleSheet(f'color:{C["accent"]}; font-weight:600;')
         self.status.addPermanentWidget(self.lbl_mode)
 
     # ── 檔案開啟 ─────────────────────────────────────────────────────────────
@@ -8145,7 +10110,7 @@ class MainWindow(QMainWindow):
         name = os.path.basename(path)
         self.drop_zone.set_busy(True, name)
         self.lbl_status.setText(f'載入中：{name} …')
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        _set_wait_cursor()
         QApplication.processEvents()
         try:
             self.ecg_data = load_ecg_file(path)
@@ -8212,7 +10177,7 @@ class MainWindow(QMainWindow):
             self.main_widget.setVisible(True)
             self.toolbar.setVisible(True)
 
-            self.setWindowTitle(f'ECG Analyzer V5 — {name}')
+            self.setWindowTitle(f'ECG Analyzer V6 — {name}')
             info = self.ecg_data.info()
             dt_str = (f"  |  📅 {info['rec_date']}  🕐 {info['rec_time']} → {info['rec_end']}"
                       if info['rec_date'] != '—' else '')
@@ -8453,7 +10418,7 @@ class MainWindow(QMainWindow):
         cfg = self.skna_cfg
         if self.ecg_data is None or cfg.get('src_ch') is None:
             self.lbl_skna_state.setText('  Off')
-            self.lbl_skna_state.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+            self.lbl_skna_state.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
             return
         src = cfg['src_ch']
         fs = self.ecg_data.fs_of(src)
@@ -8490,11 +10455,18 @@ class MainWindow(QMainWindow):
             self._on_track_display(upd, new)
             return
         n = len(self.skna_rows)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        _set_wait_cursor()
         try:
             self._apply_skna_cfg(new, interactive=False)
         finally:
             QApplication.restoreOverrideCursor()
+        if 'extra_tracks' in upd:
+            self.lbl_status.setText(
+                '已更新新增的 SKNA 軌道：'
+                + '、'.join(f"軌道 {b + 1} {skna_band_label(self.skna_cfg, b).split(' ', 1)[1]} Hz"
+                           for b in range(3, skna_band_count(self.skna_cfg) + 1))
+                + (f'，已重算 {n} 個區間' if n else ''))
+            return
         what = ('軌道 2' if ('src_ch' in upd or 'bp_lo' in upd) else '軌道 3')
         self.lbl_status.setText(
             f'已更新{what}：來源 / 帶通 = '
@@ -8524,7 +10496,7 @@ class MainWindow(QMainWindow):
 
         if new['method'] != self.skna_cfg.get('method'):
             # 演算法改變：區間要重算（S3 欄位出現或消失）
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            _set_wait_cursor()
             try:
                 self._apply_skna_cfg(new, interactive=False)
             finally:
@@ -8763,7 +10735,7 @@ class MainWindow(QMainWindow):
         self.skna_rows = derived + manual
 
         if self.ecg_data is not None and self.skna_cfg.get('src_ch') is not None:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            _set_wait_cursor()
             try:
                 for i in range(len(self.skna_rows)):
                     self._skna_compute_row(i)
@@ -8888,15 +10860,62 @@ class MainWindow(QMainWindow):
             start = max(0, self.side.skna_list.currentRow())
         if self.review_dlg is None:
             self.review_dlg = ArtifactReviewDialog(self, start)
-            g = self.geometry()
-            self.review_dlg.adjustSize()
-            self.review_dlg.move(g.right() - self.review_dlg.width() - 40,
-                                 g.bottom() - self.review_dlg.height() - 80)
+            self._place_review_dlg()
         else:
             self.review_dlg.goto(start)
         self.review_dlg.show()
         self.review_dlg.raise_()
         self.review_dlg.activateWindow()
+        self._dim_side(True)
+
+    def _dim_side(self, on: bool):
+        """判讀時把右側欄蓋上一層淡淡的底色（淡入），凸顯 Artifact 視窗；
+        判讀結束再淡出。遮罩不攔滑鼠，右側欄仍可操作。"""
+        from PyQt6.QtCore import QVariantAnimation, QEasingCurve
+        veil = getattr(self, '_side_veil', None)
+        if on and (veil is None or not _alive(veil)):
+            veil = self._side_veil = _FadeVeil(self.side, 'bg', 0.0)
+        if veil is None or not _alive(veil):
+            return
+        old = getattr(self, '_side_veil_anim', None)
+        if old is not None:
+            old.stop()
+        an = QVariantAnimation(self)
+        an.setStartValue(float(veil._a))
+        an.setEndValue(0.62 if on else 0.0)
+        an.setDuration(320 if on else 240)
+        an.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        an.valueChanged.connect(lambda v, w=veil: _alive(w) and w.set_alpha(v))
+        if not on:
+            def _gone(w=veil):
+                if _alive(w):
+                    w.deleteLater()
+                if getattr(self, '_side_veil', None) is w:
+                    self._side_veil = None
+            an.finished.connect(_gone)
+        self._side_veil_anim = an
+        veil.raise_()
+        an.start()
+
+    def _place_review_dlg(self):
+        """直式判讀視窗疊在右側欄上方，左邊的波形軌道完全不被遮住。"""
+        dlg = self.review_dlg
+        if dlg is None:
+            return
+        side = self.side
+        w = max(240, min(340, side.width() - 16))
+        dlg.setFixedWidth(w)
+        dlg.adjustSize()
+        tl = side.mapToGlobal(QPoint(0, 0))
+        x = tl.x() + max(0, (side.width() - w) // 2)
+        y = tl.y() + 56
+        scr = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        # 主視窗右側螢幕還有空間時，乾脆放到主視窗外面
+        g = self.frameGeometry()
+        if g.right() + 12 + w <= scr.right():
+            x, y = g.right() + 12, max(scr.top(), g.top() + 40)
+        y = min(y, scr.bottom() - dlg.height() - 8)
+        dlg.move(int(x), int(max(scr.top(), y)))
 
     def _skna_goto_index(self, i: int):
         if 0 <= i < len(self.skna_rows):
@@ -9078,10 +11097,10 @@ class MainWindow(QMainWindow):
             parts.append(f'BP {self.waveform.bp_lo:.0f}–{self.waveform.bp_hi:.0f} Hz')
         if parts:
             self.lbl_filter_state.setText('  ' + ' | '.join(parts))
-            self.lbl_filter_state.setStyleSheet(f'color:{C["accent"]};font-size:11px;')
+            self.lbl_filter_state.setStyleSheet(f'color:{C["text"]};font-size:12px;')
         else:
             self.lbl_filter_state.setText('  Off')
-            self.lbl_filter_state.setStyleSheet(f'color:{C["dim"]};font-size:11px;')
+            self.lbl_filter_state.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
 
     def _detect_peaks(self):
         if self.ecg_data is None:
@@ -9145,18 +11164,14 @@ class MainWindow(QMainWindow):
         else:
             info_str = f'總長度：{fmt_hms(dur)}'
         lbl_info = QLabel(f'記錄時間：{info_str}')
-        lbl_info.setStyleSheet(f'color:{C["accent"]}; font-size:11px;')
+        lbl_info.setStyleSheet(f'color:{C["text"]}; font-size:12px;')
         lay.addWidget(lbl_info)
 
-        edit_style = (
-            f'QLineEdit{{background:{C["panel"]};color:{C["text"]};'
-            f'border:1px solid {C["border"]};border-radius:6px;'
-            f'padding:6px 10px;font-size:14px;}}'
-            f'QLineEdit:focus{{border-color:{C["accent"]};}}')
+        edit_style = 'QLineEdit{padding:6px 12px;font-size:15px;border-radius:12px;}'
 
         # ── 相對時間 ──
         grp_rel = QGroupBox('相對時間（從記錄開始）')
-        grp_rel.setStyleSheet(f'QGroupBox{{color:{C["dim"]};font-size:11px;}}')
+        grp_rel.setStyleSheet('')
         rel_lay = QVBoxLayout(grp_rel)
         edit_rel = QLineEdit()
         edit_rel.setPlaceholderText('秒數  /  mm:ss  /  hh:mm:ss    例：48    01:23    1:23:45')
@@ -9166,7 +11181,7 @@ class MainWindow(QMainWindow):
 
         # ── 絕對時間 ──
         grp_abs = QGroupBox('絕對時間（時鐘時間）')
-        grp_abs.setStyleSheet(f'QGroupBox{{color:{C["dim"]};font-size:11px;}}')
+        grp_abs.setStyleSheet('')
         abs_lay = QVBoxLayout(grp_abs)
         edit_abs = QLineEdit()
         if rec_dt:
@@ -9180,7 +11195,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(grp_abs)
 
         lbl_err = QLabel('')
-        lbl_err.setStyleSheet(f'color:{C["red"]}; font-size:11px;')
+        lbl_err.setStyleSheet(f'color:{C["red"]}; font-size:12px;')
         lay.addWidget(lbl_err)
 
         btn_row = QHBoxLayout()
@@ -9603,8 +11618,8 @@ S3 演算法（移除心電干擾）：
 # ══════════════════════════════════════════════════════════════════════════════
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName('ECG Analyzer V5')
-    # Dock / 視窗圖示（由 ECG Analyzer.app 傳入）
+    app.setApplicationName('ECG Analyzer V6')
+    # Dock / 視窗圖示（由 ECG Analyzer V6.app 傳入）
     _icon = os.environ.get('ECG_APP_ICON')
     if not _icon and _IS_WIN:
         # Windows：視窗與工作列用跟 macOS 版相同的圖示
@@ -9615,26 +11630,41 @@ def main():
             # 工作列顯示的是 Python 的圖示而不是本程式的
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                'LabTools.ECGAnalyzer.V5')
+                'LabTools.ECGAnalyzer.V6')
         except Exception:
             pass
     if _icon and os.path.exists(_icon):
         from PyQt6.QtGui import QIcon
         app.setWindowIcon(QIcon(_icon))
-    app.setApplicationVersion('5.0')
+    app.setApplicationVersion('6.0')
     app.setOrganizationName('Lab Tools')
+    # Fusion 是可完整套用樣式表的跨平台基底；外觀全部由下方的 Apple 風格
+    # 樣式表決定，macOS／Windows 看起來一致。
+    app.setStyle('Fusion')
     if _IS_WIN:
         # 座標軸刻度與標題等不經過樣式表的文字也統一用微軟正黑體
         _f = QFont(app.font())
         _f.setFamilies(list(_UI_FONT_FAMILIES))
+        _f.setPixelSize(13)
         app.setFont(_f)
+    else:
+        # macOS：系統字型（San Francisco；中文自動由蘋方補字），
+        # 相當於網頁的 -apple-system / BlinkMacSystemFont
+        from PyQt6.QtGui import QFontDatabase
+        _f = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont)
+        if not _IS_MAC:
+            _f.setFamilies(list(_UI_FONT_FAMILIES))
+        _f.setPixelSize(13)
+        app.setFont(_f)
+    apply_app_palette(app)
     # 群組框標題的預留高度要等 QApplication 建好、能量字型之後才算得出來
-    _gm = group_title_margin(11, _UI_FONT_FAMILIES)
-    app.setStyleSheet(
-        STYLESHEET
-        + f'QGroupBox {{ margin-top: {_gm}px; }}'
-        + 'QGroupBox::title { subcontrol-origin: margin; left: 10px; top: 0px;'
-        + ' padding: 0px 3px; }')
+    global STYLESHEET
+    _gm = group_title_margin(12, None) + 4
+    STYLESHEET = build_stylesheet(_gm)
+    app.setStyleSheet(STYLESHEET)
+    # 微交互：按下縮放＋彈簧回彈、對話框彈入、選單毛玻璃
+    app._micro = MicroInteractions(app)
+    app.installEventFilter(app._micro)
 
     win = MainWindow()
     win.show()
