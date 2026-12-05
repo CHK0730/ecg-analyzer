@@ -18,6 +18,7 @@ import os
 import json
 import csv
 import struct
+import re
 import datetime
 import traceback
 import time
@@ -83,7 +84,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QAction, QIcon, QFont, QFontMetrics, QColor, QPalette, QDragEnterEvent,
     QDropEvent, QKeySequence, QPixmap, QPainter, QLinearGradient,
-    QShortcut, QPen, QPainterPath, QImage,
+    QShortcut, QPen, QPainterPath, QImage, QPolygonF,
 )
 
 import pyqtgraph as pg
@@ -1328,6 +1329,13 @@ def _icon_path(name: str) -> QPainterPath:
         poly((12, 4), (20.5, 8.6), (12, 13.2), (3.5, 8.6), close=True)
         poly((3.5, 12.6), (12, 17.2), (20.5, 12.6))
         poly((3.5, 16.2), (12, 20.8), (20.5, 16.2))
+    elif name == 'gear':
+        circle(12, 12, 3.0)
+        for k in range(8):
+            a = math.radians(k * 45)
+            ca, sa = math.cos(a), math.sin(a)
+            poly((12 + 6.2 * ca, 12 + 6.2 * sa), (12 + 8.8 * ca, 12 + 8.8 * sa))
+        circle(12, 12, 6.2)
     elif name == 'plus':
         poly((12, 5), (12, 19)); poly((5, 12), (19, 12))
     elif name == 'pin':
@@ -2796,6 +2804,7 @@ SKNA_DEFAULTS = {
     's3_hp_hz':      1.0,      # S3 前置高通截止 (Hz)
     's3_K':          30,       # S3 非局部中位數鄰居數
     's3_detrend':    True,     # S3 後移除慢速漂移
+    's3_beat_fit':   True,     # S3 逐拍校正 R 波對位（取樣點以下）與振幅
     'nact_compat':   True,     # 另外輸出 Nerveact 相容的 aSKNA（逐窗單向濾波）
     'nact_win':      10.0,     # Nerveact 相容模式的切窗長度 (s)
     # 額外的 SKNA 軌道（軌道 4、5…）：每個 {'src_ch', 'bp_lo', 'bp_hi'}。
@@ -3593,11 +3602,58 @@ def guess_skna_channels(data):
 # ══════════════════════════════════════════════════════════════════════════════
 # R-peak 偵測（共用邏輯，供背景執行緒與測量範圍 BPM 共用）
 # ══════════════════════════════════════════════════════════════════════════════
+# R-peak 自動偵測的可調條件（ECG 頁「偵測設定…」）。預設值＝V5 以前寫死的數值，
+# 不調整時偵測結果與以前完全相同。
+RPEAK_DEFAULTS = {
+    'band_follow_filter': True,   # 「濾波」對話框啟用帶通時，偵測頻帶跟著它
+    'band_lo':     5.0,           # 偵測用帶通 (Hz)
+    'band_hi':     150.0,
+    'order':       3,             # Butterworth 階數
+    'polarity':    'auto',        # 'auto'／'pos'（R 波朝上）／'neg'（朝下）
+    'pct':         88.0,          # 門檻＝濾波後訊號的第幾百分位
+    'thr_ratio':   0.65,          # 候選峰值高度至少要達門檻的幾倍
+    'min_dist_ms': 60.0,          # 兩個候選峰值的最小間距 (ms)
+    'rel_filter':  True,          # 排除明顯偏矮的假峰值（T 波等）
+    'rel_ratio':   0.5,           # 低於候選峰值中位數的幾倍就排除
+    'refine':      True,          # 在原始訊號中把峰值精修到真正的最大點
+}
+RPEAK_CFG = dict(RPEAK_DEFAULTS)
+
+
+def rpeak_cfg_load() -> dict:
+    """讀取儲存的 R-peak 偵測設定（缺的項目用預設值補齊）。"""
+    cfg = dict(RPEAK_DEFAULTS)
+    try:
+        raw = QSettings(_SETTINGS_ORG, _SETTINGS_APP).value('rpeak_cfg', '')
+        if raw:
+            d = json.loads(str(raw))
+            for k, v in d.items():
+                if k in cfg:
+                    cfg[k] = type(RPEAK_DEFAULTS[k])(v) if not isinstance(
+                        RPEAK_DEFAULTS[k], bool) else bool(v)
+    except Exception:
+        pass
+    return cfg
+
+
+def rpeak_cfg_save(cfg: dict):
+    try:
+        QSettings(_SETTINGS_ORG, _SETTINGS_APP).setValue(
+            'rpeak_cfg', json.dumps({k: cfg[k] for k in RPEAK_DEFAULTS}))
+    except Exception:
+        pass
+
+
 def detect_r_peaks_and_stats(data: np.ndarray, fs: float,
                               notch_freq: float = 0.0,
                               bp_enabled: bool = False,
-                              bp_lo: float = 1.0, bp_hi: float = 150.0):
-    """偵測 R-peak 並計算 RR/HR 統計。回傳 (peaks, stats)；資料不足時 stats 為 {}。"""
+                              bp_lo: float = 1.0, bp_hi: float = 150.0,
+                              cfg: dict | None = None):
+    """偵測 R-peak 並計算 RR/HR 統計。回傳 (peaks, stats)；資料不足時 stats 為 {}。
+
+    cfg：偵測條件（見 RPEAK_DEFAULTS）；省略時用目前的設定 RPEAK_CFG。"""
+    c = dict(RPEAK_DEFAULTS)
+    c.update(cfg if cfg is not None else RPEAK_CFG)
     # notch filter（先做，避免電源雜訊干擾），保留一份供之後定位精修使用
     raw = data
     if notch_freq > 0:
@@ -3606,23 +3662,28 @@ def detect_r_peaks_and_stats(data: np.ndarray, fs: float,
     # bandpass: use user-defined range if enabled, else default 5–150 Hz
     # （此頻帶濾波僅用來讓「粗略」峰值偵測更穩定；帶通會把很尖銳的
     #   needle 訊號抹平，因此實際峰值位置之後會在原始訊號中重新精修）
-    lo_hz = bp_lo if bp_enabled else 5.0
-    hi_hz = bp_hi if bp_enabled else 150.0
+    if bp_enabled and c['band_follow_filter']:
+        lo_hz, hi_hz = bp_lo, bp_hi
+    else:
+        lo_hz, hi_hz = float(c['band_lo']), float(c['band_hi'])
     nyq = fs / 2
     lo = max(lo_hz / nyq, 1e-4)
     hi = min(hi_hz / nyq, 0.98)
+    order = int(max(1, min(8, c['order'])))
     if lo < hi:
-        b, a = butter(3, [lo, hi], btype='band')
+        b, a = butter(order, [lo, hi], btype='band')
         filt = filtfilt(b, a, raw)
     else:
         filt = raw.copy()
 
-    thresh = np.percentile(filt, 88)
+    pct = float(min(99.9, max(50.0, c['pct'])))
+    thresh = np.percentile(filt, pct)
     flipped = False
-    if thresh <= 0:
+    pol = c.get('polarity', 'auto')
+    if pol == 'neg' or (pol == 'auto' and thresh <= 0):
         filt = -filt
         flipped = True
-        thresh = np.percentile(filt, 88)
+        thresh = np.percentile(filt, pct)
 
     # min_dist 只是用來避免同一個 QRS/spike 的抖動或 overshoot 被誤算成
     # 兩拍，跟「兩次真正心跳最少要間隔多久」無關，所以只需比單一個尖峰
@@ -3630,18 +3691,19 @@ def detect_r_peaks_and_stats(data: np.ndarray, fs: float,
     # 心跳很快、很規律的資料上，會讓 find_peaks 自己的 distance 限制
     # 把兩個都合法、只是間距較近的真實峰值直接刪掉一個。這裡改用較保守
     # 的下限（約對應 1000 bpm），只防止單一尖峰內的雜訊重複偵測。
-    min_dist = max(5, int(fs * 0.06))
-    peaks, _ = find_peaks(filt, height=thresh * 0.65, distance=min_dist)
+    min_dist = max(2, int(fs * float(c['min_dist_ms']) / 1000.0))
+    peaks, _ = find_peaks(filt, height=thresh * float(c['thr_ratio']),
+                          distance=min_dist)
 
     # ── 排除較弱的假峰值（例如 T 波／隆起波形）────────────────────────────
     # 縮小 min_dist 後，QRS 之間較弱的隆起波形有機會因為離兩側真正的
     # R-peak 都超過 min_dist，而被單獨偵測成一個多餘的峰值。真正的
     # R-peak 彼此振幅通常相當接近，明顯比雜訊/T 波矮很多，所以用候選
     # 峰值本身振幅的中位數做一個相對門檻，把明顯偏矮的候選點濾掉。
-    if len(peaks) >= 3:
+    if c['rel_filter'] and len(peaks) >= 3:
         heights = filt[peaks]
         med_h = np.median(heights)
-        peaks = peaks[heights >= med_h * 0.5]
+        peaks = peaks[heights >= med_h * float(c['rel_ratio'])]
 
     # ── 峰值定位精修 ──────────────────────────────────────────────────────
     # 帶通濾波後找到的位置只是「粗略」位置，尖銳的 needle 訊號常被濾波
@@ -3649,7 +3711,7 @@ def detect_r_peaks_and_stats(data: np.ndarray, fs: float,
     # 電源雜訊，未經頻帶平滑）」訊號中，於每個粗略峰值自己的區間內
     # （以與左右相鄰峰值的中點為界，避免誤跨到別拍）尋找振幅真正最大的
     # 樣本點，把峰值精確定位到該點上。
-    if len(peaks) > 0:
+    if len(peaks) > 0 and c['refine']:
         sign = -1.0 if flipped else 1.0
         n = len(raw)
         # 第一拍／最後一拍沒有左右相鄰峰值可以取中點，改用資料本身估計
@@ -3732,6 +3794,7 @@ class PeakDetector(QThread):
         self.bp_enabled = bp_enabled
         self.bp_lo = bp_lo
         self.bp_hi = bp_hi
+        self.cfg = dict(RPEAK_CFG)      # 偵測當下的條件快照（執行緒期間被改也不影響）
 
     def run(self):
         try:
@@ -3739,7 +3802,8 @@ class PeakDetector(QThread):
                 self.data, self.fs,
                 notch_freq=self.notch_freq,
                 bp_enabled=self.bp_enabled,
-                bp_lo=self.bp_lo, bp_hi=self.bp_hi)
+                bp_lo=self.bp_lo, bp_hi=self.bp_hi,
+                cfg=self.cfg)
             self.finished.emit(peaks, stats)
         except Exception:
             self.finished.emit(np.array([]), {})
@@ -5531,6 +5595,8 @@ class WaveformWidget(QWidget):
             w = 0
         if w <= 0:
             w = 1200
+        if getattr(self, '_export_pts', 0):
+            return int(self._export_pts)      # 截圖匯出：用更高的點數
         if getattr(self, '_fast', False):
             # 按住往前／往後連續移動時先用草稿解析度（每像素 3 點），
             # 每一步畫得快、放開時跟得上；停下來後立刻用完整解析度重畫
@@ -6682,6 +6748,171 @@ class DropZone(QWidget):
 # ══════════════════════════════════════════════════════════════════════════════
 # 濾波設定對話框
 # ══════════════════════════════════════════════════════════════════════════════
+class RpeakSettingsDialog(QDialog):
+    """R-peak 自動偵測條件設定（ECG 頁「偵測設定…」）。"""
+
+    def __init__(self, parent, cfg: dict, filter_bp: tuple | None = None):
+        super().__init__(parent)
+        self.setWindowTitle('R-peak 偵測設定')
+        self.setStyleSheet(_dialog_style())
+        self.setMinimumWidth(460)
+        self._filter_bp = filter_bp          # (lo, hi)；濾波帶通沒開時為 None
+        c = dict(RPEAK_DEFAULTS)
+        c.update(cfg or {})
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        def dspin(lo, hi, dec, step, val, suffix='', w=96):
+            sp = QDoubleSpinBox()
+            sp.setRange(lo, hi); sp.setDecimals(dec); sp.setSingleStep(step)
+            sp.setValue(float(val)); sp.setMinimumWidth(w)
+            if suffix:
+                sp.setSuffix(suffix)
+            return sp
+
+        def row(*ws, stretch=True):
+            h = QHBoxLayout(); h.setSpacing(8)
+            for w in ws:
+                if isinstance(w, str):
+                    lb = QLabel(w); h.addWidget(lb)
+                else:
+                    h.addWidget(w)
+            if stretch:
+                h.addStretch()
+            return h
+
+        # ── 偵測頻帶 ──
+        g1 = HelpGroupBox(
+            '偵測頻帶',
+            '偵測前先把訊號做帶通濾波，讓 QRS 尖峰突出、壓掉基線漂移與高頻雜訊。'
+            '這個濾波只用來「找」峰值，峰值的最終位置仍會在原始訊號上精修。\n\n'
+            '預設 5–150 Hz、3 階 Butterworth。基線漂移嚴重時可提高低截止（例如 10 Hz）；'
+            '雜訊很多時可降低高截止（例如 40 Hz）。\n\n'
+            '「跟隨濾波設定」開啟時，若在「濾波…」啟用了帶通，就改用那組頻帶。')
+        v1 = QVBoxLayout(g1); v1.setSpacing(8)
+        self.chk_follow = QCheckBox('「濾波」啟用帶通時，改用濾波的頻帶')
+        self.chk_follow.setChecked(bool(c['band_follow_filter']))
+        v1.addWidget(self.chk_follow)
+        self.sp_lo = dspin(0.1, 5000, 1, 1, c['band_lo'], ' Hz')
+        self.sp_hi = dspin(1, 20000, 0, 10, c['band_hi'], ' Hz')
+        self.sp_order = QSpinBox(); self.sp_order.setRange(1, 8)
+        self.sp_order.setValue(int(c['order'])); self.sp_order.setMinimumWidth(70)
+        v1.addLayout(row('低截止', self.sp_lo, '高截止', self.sp_hi))
+        v1.addLayout(row('濾波階數', self.sp_order))
+        self.lbl_band_note = QLabel('')
+        self.lbl_band_note.setWordWrap(True)
+        self.lbl_band_note.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
+        v1.addWidget(self.lbl_band_note)
+        lay.addWidget(g1)
+
+        # ── 門檻 ──
+        g2 = HelpGroupBox(
+            '門檻',
+            '極性：R 波朝上選「正向」、朝下選「負向」；「自動」依訊號分布判斷（預設）。\n\n'
+            '門檻百分位：以濾波後訊號的第 N 百分位當基準門檻（預設 88）。'
+            '心跳很慢、QRS 佔訊號比例很小時可提高（例如 95）；心跳很快時可降低。\n\n'
+            '門檻比例：候選峰值的高度至少要達「基準門檻 × 比例」（預設 0.65）。'
+            '漏抓較矮的 R 波時調低；誤抓雜訊時調高。')
+        v2 = QVBoxLayout(g2); v2.setSpacing(8)
+        self.rb_pol = [QRadioButton(t) for t in ('自動', '正向', '負向')]
+        _grp = QButtonGroup(self)
+        for k, rb in enumerate(self.rb_pol):
+            _grp.addButton(rb, k)
+        self.rb_pol[{'auto': 0, 'pos': 1, 'neg': 2}.get(c['polarity'], 0)].setChecked(True)
+        self.seg_pol = segmented_from_radios(self.rb_pol)
+        self.seg_pol.setFixedWidth(220)
+        v2.addLayout(row('極性', self.seg_pol))
+        self.sp_pct = dspin(50, 99.9, 1, 1, c['pct'], '', 80)
+        self.sp_ratio = dspin(0.05, 2.0, 2, 0.05, c['thr_ratio'], '', 80)
+        v2.addLayout(row('門檻百分位', self.sp_pct, '門檻比例', self.sp_ratio))
+        lay.addWidget(g2)
+
+        # ── 峰值篩選 ──
+        g3 = HelpGroupBox(
+            '峰值篩選',
+            '最小間距：兩個候選峰值至少相隔多久（預設 60 ms）。只用來避免同一個 QRS 的'
+            '抖動被算成兩拍；心跳越快（例如小鼠 600 bpm，RR≈100 ms）要設得越小。\n\n'
+            '排除偏矮的峰值：候選峰值低於「全部候選峰值高度中位數 × 比例」就排除'
+            '（預設開啟、0.5），用來去掉 T 波等較矮的隆起。R 波高度變化很大時可關閉或調低。\n\n'
+            '峰值精修：在未經帶通的原始訊號中，把每個峰值移到該拍真正的最大點（預設開啟）。')
+        v3 = QVBoxLayout(g3); v3.setSpacing(8)
+        self.sp_dist = dspin(1, 2000, 0, 5, c['min_dist_ms'], ' ms')
+        v3.addLayout(row('最小間距', self.sp_dist))
+        self.chk_rel = QCheckBox('排除偏矮的峰值（T 波等）')
+        self.chk_rel.setChecked(bool(c['rel_filter']))
+        self.sp_rel = dspin(0.05, 1.0, 2, 0.05, c['rel_ratio'], '', 80)
+        v3.addLayout(row(self.chk_rel, '比例', self.sp_rel))
+        self.chk_refine = QCheckBox('在原始訊號上精修峰值位置')
+        self.chk_refine.setChecked(bool(c['refine']))
+        v3.addWidget(self.chk_refine)
+        lay.addWidget(g3)
+
+        self.chk_rel.toggled.connect(self.sp_rel.setEnabled)
+        self.sp_rel.setEnabled(self.chk_rel.isChecked())
+        for w in (self.chk_follow,):
+            w.toggled.connect(self._refresh_note)
+        self._refresh_note()
+
+        # ── 按鈕 ──
+        btns = QHBoxLayout(); btns.setSpacing(8)
+        b_def = QPushButton('還原預設')
+        b_def.setAutoDefault(False)
+        b_def.clicked.connect(self._reset)
+        btns.addWidget(b_def)
+        btns.addStretch()
+        b_cancel = QPushButton('取消')
+        b_cancel.setAutoDefault(False)
+        b_cancel.clicked.connect(self.reject)
+        self.b_ok = QPushButton('套用並重新偵測')
+        self.b_ok.setDefault(True)
+        self.b_ok.clicked.connect(self._accept)
+        btns.addWidget(b_cancel)
+        btns.addWidget(self.b_ok)
+        lay.addLayout(btns)
+
+    def _refresh_note(self, *_):
+        use_f = self.chk_follow.isChecked() and self._filter_bp is not None
+        for w in (self.sp_lo, self.sp_hi):
+            w.setEnabled(not use_f)
+        if use_f:
+            self.lbl_band_note.setText(
+                f'目前使用「濾波」的帶通：{self._filter_bp[0]:.0f}–{self._filter_bp[1]:.0f} Hz')
+        else:
+            self.lbl_band_note.setText('目前使用上方的偵測頻帶。')
+
+    def _reset(self):
+        d = RPEAK_DEFAULTS
+        self.chk_follow.setChecked(d['band_follow_filter'])
+        self.sp_lo.setValue(d['band_lo']); self.sp_hi.setValue(d['band_hi'])
+        self.sp_order.setValue(d['order'])
+        self.rb_pol[0].click()
+        self.sp_pct.setValue(d['pct']); self.sp_ratio.setValue(d['thr_ratio'])
+        self.sp_dist.setValue(d['min_dist_ms'])
+        self.chk_rel.setChecked(d['rel_filter']); self.sp_rel.setValue(d['rel_ratio'])
+        self.chk_refine.setChecked(d['refine'])
+
+    def _accept(self):
+        if self.sp_lo.isEnabled() and self.sp_lo.value() >= self.sp_hi.value():
+            QMessageBox.warning(self, '頻帶不合理', '低截止必須小於高截止。')
+            return
+        self.accept()
+
+    def get_settings(self) -> dict:
+        pol = ('auto', 'pos', 'neg')[[r.isChecked() for r in self.rb_pol].index(True)]
+        return {
+            'band_follow_filter': self.chk_follow.isChecked(),
+            'band_lo': float(self.sp_lo.value()), 'band_hi': float(self.sp_hi.value()),
+            'order': int(self.sp_order.value()),
+            'polarity': pol,
+            'pct': float(self.sp_pct.value()), 'thr_ratio': float(self.sp_ratio.value()),
+            'min_dist_ms': float(self.sp_dist.value()),
+            'rel_filter': self.chk_rel.isChecked(), 'rel_ratio': float(self.sp_rel.value()),
+            'refine': self.chk_refine.isChecked(),
+        }
+
+
 class FilterSettingsDialog(QDialog):
     def __init__(self, parent, notch_freq=0.0, bp_enabled=False,
                  bp_lo=1.0, bp_hi=150.0):
@@ -7172,16 +7403,91 @@ def _refine_rpeaks_for_s3(x, locs, fs, win_sec=0.05, min_gap_sec=0.01):
     return np.asarray(keep, dtype=np.int64)
 
 
+def _s3_beat_fit(x, ecg_est, locs, fs, half_ms=None,
+                 max_shift_ms=0.3, max_gain=0.2):
+    """逐拍校正 S3 的心電估計：在每拍 QRS 附近擬合「取樣點以下的時間位移」與「振幅」。
+
+    S3 的模板是相似心跳的中位數，再以整數取樣點對齊 R 波。真正的 R 峰常落在
+    兩個取樣點之間（10 kHz 時相差可達 50 µs），QRS 又極陡（小鼠可達 1 mV/ms），
+    這一點點錯位就會在 R 波處留下雙相的小殘餘；QRS 高度隨呼吸的變化也會留下殘餘。
+
+    對每一拍，在 R 前後 ±half_ms 內用最小平方解
+        原始 − 估計 ≈ α·(估計 − 平均) + β·d(估計)/dt + γ
+    α 是振幅差、β 對應時間位移 δ = −β／(1+α)（一階泰勒展開，δ 遠小於一個
+    取樣點時很準）。δ 與 α 都有上限，避免把真的神經活動當成心電扣掉；
+    窗口兩端用餘弦漸變，不會在窗口邊界產生階梯。
+
+    回傳 (校正後的心電估計, 統計 dict)。
+    """
+    x = np.asarray(x, dtype=np.float64)
+    q_all = np.asarray(ecg_est, dtype=np.float64).copy()
+    locs = np.asarray(locs, dtype=np.int64)
+    N = len(x)
+    if len(locs) < 3:
+        return q_all, {'applied': 0}
+    rr = float(np.median(np.diff(locs))) / fs
+    if half_ms is None:
+        half_ms = float(np.clip(rr * 0.12 * 1000.0, 8.0, 50.0))
+    w = max(3, int(round(half_ms / 1000.0 * fs)))
+    n_win = 2 * w + 1
+    # 餘弦漸變（Tukey，兩端各 25%）
+    taper = np.ones(n_win)
+    k = max(1, n_win // 4)
+    ramp = 0.5 * (1 - np.cos(np.linspace(0, np.pi, k)))
+    taper[:k] = ramp
+    taper[-k:] = ramp[::-1]
+    max_shift = max_shift_ms / 1000.0
+    shifts, gains, e0, e1 = [], [], 0.0, 0.0
+    applied = 0
+    for L in locs:
+        a, b = int(L) - w, int(L) + w + 1
+        if a < 0 or b > N:
+            continue
+        q = q_all[a:b]
+        r = x[a:b] - q
+        qc = q - q.mean()
+        dq = np.gradient(q) * fs
+        if not np.any(dq):
+            continue
+        M = np.column_stack([qc, dq, np.ones(n_win)])
+        try:
+            (al, be, _ga), *_ = np.linalg.lstsq(M, r, rcond=None)
+        except np.linalg.LinAlgError:
+            continue
+        al = float(np.clip(al, -max_gain, max_gain))
+        dlt = float(np.clip(-be / (1.0 + al), -max_shift, max_shift))
+        be = -dlt * (1.0 + al)
+        corr = (al * qc + be * dq) * taper
+        rc = r - corr
+        before = float(np.sum((r - r.mean()) ** 2))
+        after = float(np.sum((rc - rc.mean()) ** 2))
+        if after >= before:
+            continue                        # 沒有改善就不動這一拍
+        q_all[a:b] = q + corr
+        shifts.append(dlt)
+        gains.append(al)
+        e0 += before
+        e1 += after
+        applied += 1
+    st = {'applied': applied, 'n_beat': int(len(locs)), 'half_ms': float(half_ms)}
+    if applied:
+        st.update(shift_sd_us=float(np.std(shifts) * 1e6),
+                  gain_sd_pct=float(np.std(gains) * 100),
+                  resid_drop_pct=float((1 - e1 / e0) * 100) if e0 > 0 else 0.0)
+    return q_all, st
+
+
 S3_DEFAULTS = {
     'hp_hz':   1.0,     # 前置高通截止 (Hz)：移除基線漂移
     'K':       30,      # 非局部中位數的鄰居數
     'detrend': True,    # 減去慢速漂移
     'loss':    'fro',
+    'beat_fit': True,   # 逐拍擬合時間位移與振幅（_s3_beat_fit）
 }
 
 
 def s3_decompose(x, fs, locs, hp_hz=1.0, K=30, detrend=True, loss='fro',
-                 progress=None, should_stop=None):
+                 progress=None, should_stop=None, beat_fit=True):
     """完整 S3 流程，對應 AnalyzeExample.m。
 
     回傳 dict：
@@ -7250,6 +7556,13 @@ def s3_decompose(x, fs, locs, hp_hz=1.0, K=30, detrend=True, loss='fro',
         progress(0.92, '重組心電成分…')
     xq_ecg, _chk = stitch_all(YOSc2, locs, N, p1)
 
+    # 逐拍校正：取樣點以下的時間位移＋振幅（減少 R 波處的雙相殘餘）
+    fit_stats = {'applied': 0}
+    if beat_fit:
+        if progress:
+            progress(0.94, '逐拍校正 R 波對位與振幅…')
+        xq_ecg, fit_stats = _s3_beat_fit(x, xq_ecg, locs, fs)
+
     sna0 = x - xq_ecg
     if detrend:
         if progress:
@@ -7268,7 +7581,7 @@ def s3_decompose(x, fs, locs, hp_hz=1.0, K=30, detrend=True, loss='fro',
         progress(1.0, '完成')
     return {'sna': sna, 'ecg': ecg, 'locs': locs, 'p1': p1, 'p2': p2,
             'rank': int(r_p), 'k': int(k), 'flipped': flipped,
-            'n_beat': len(locs), 'sat_pct': sat_pct,
+            'n_beat': len(locs), 'sat_pct': sat_pct, 'beat_fit': fit_stats,
             'flat_pct': flat_pct, 'bad_pct': bad_pct}
 
 
@@ -7364,6 +7677,7 @@ class S3Worker(QThread):
                 hp_hz=cfg.get('s3_hp_hz', 1.0),
                 K=int(cfg.get('s3_K', 30)),
                 detrend=bool(cfg.get('s3_detrend', True)),
+                beat_fit=bool(cfg.get('s3_beat_fit', True)),
                 progress=lambda f, m: self.progress_sig.emit(f, m),
                 should_stop=self._should_stop)
 
@@ -7400,7 +7714,8 @@ def s3_param_key(cfg: dict):
     """會影響 S3 結果的參數組合；用來判斷快取是否還有效。"""
     return (cfg.get('src_ch'), cfg.get('ecg_ch'),
             float(cfg.get('s3_hp_hz', 1.0)), int(cfg.get('s3_K', 30)),
-            bool(cfg.get('s3_detrend', True)), float(cfg.get('notch', 0.0)))
+            bool(cfg.get('s3_detrend', True)), float(cfg.get('notch', 0.0)),
+            bool(cfg.get('s3_beat_fit', True)))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -7575,13 +7890,20 @@ class SknaSettingsDialog(QDialog):
         s3row.addWidget(self.chk_s3_dt)
         s3row.addStretch()
         vm.addLayout(s3row)
+        self.chk_s3_bf = QCheckBox('逐拍校正 R 波對位與振幅（減少 R 波處的心電殘留）')
+        self.chk_s3_bf.setChecked(bool(self._cfg.get('s3_beat_fit', True)))
+        self.chk_s3_bf.setToolTip(
+            'S3 以整數取樣點對齊 R 波；真正的 R 峰常落在兩點之間，QRS 又很陡，\n'
+            '一點點錯位就會在 R 波處留下雙相小殘餘。開啟後會在每拍 QRS 附近\n'
+            '擬合取樣點以下的時間位移（上限 ±0.3 ms）與振幅（上限 ±20%）再扣除。')
+        vm.addWidget(self.chk_s3_bf)
 
         self.lbl_s3_state = WrapLabel('')
         vm.addWidget(self.lbl_s3_state)
 
         def _sync_s3(*_):
             on = self.rb_s3.isChecked()
-            for w_ in (self.spin_s3_hp, self.spin_s3_K, self.chk_s3_dt):
+            for w_ in (self.spin_s3_hp, self.spin_s3_K, self.chk_s3_dt, self.chk_s3_bf):
                 w_.setEnabled(on)
             if not on:
                 self.lbl_s3_state.setText('')
@@ -7983,6 +8305,7 @@ class SknaSettingsDialog(QDialog):
             's3_hp_hz':      self.spin_s3_hp.value(),
             's3_K':          int(self.spin_s3_K.value()),
             's3_detrend':    self.chk_s3_dt.isChecked(),
+            's3_beat_fit':   self.chk_s3_bf.isChecked(),
             'nact_compat':   self.chk_nact.isChecked(),
             'nact_win':      self.spin_nact.value(),
         })
@@ -9598,6 +9921,7 @@ def export_skna_xlsx(path: str, data, cfg: dict, rows: list, s3_info=None):
          ('S3 前置高通 (Hz)', cfg.get('s3_hp_hz', 1.0)),
          ('S3 鄰居數 K', cfg.get('s3_K', 30)),
          ('S3 移除慢速漂移', '是' if cfg.get('s3_detrend', True) else '否'),
+         ('S3 逐拍校正 R 波對位與振幅', '是' if cfg.get('s3_beat_fit', True) else '否'),
          ('S3 執行時間',
           s3c['when'].strftime('%Y-%m-%d %H:%M:%S')
           if isinstance(s3c.get('when'), datetime.datetime) else '')]
@@ -9738,6 +10062,529 @@ def _add_judge_summary(wb, ws, headers, n_rows: int, unit: str, cfg: dict):
 # ══════════════════════════════════════════════════════════════════════════════
 # 主視窗
 # ══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
+# 軌道截圖：選擇軌道與時間範圍，輸出可編輯的向量圖（SVG／PDF）或透明 PNG
+# ══════════════════════════════════════════════════════════════════════════════
+SHOT_DEFAULTS = {
+    'fmt': 'svg',          # 'svg'／'pdf'／'png'
+    'transparent': True,   # 移除背景
+    'axes': False,         # 座標軸與刻度
+    'grid': False,         # 格線
+    'scalebar': True,      # 比例尺（無座標軸時用來表示振幅與時間）
+    'names': True,         # 軌道名稱
+    'markers': False,      # R-peak、時間戳記、區間等標記
+    'mono': False,         # 波形改成黑色
+    'width': 1600,         # 圖寬 (px)
+    'track_h': 220,        # 每軌高度 (px)
+}
+
+
+def _nice_step(span: float, target: int = 4) -> float:
+    """1–2–5 的刻度間距。"""
+    if not np.isfinite(span) or span <= 0:
+        return 1.0
+    raw = span / max(1, target)
+    p = 10 ** math.floor(math.log10(raw))
+    for m in (1, 2, 5, 10):
+        if raw <= m * p:
+            return m * p
+    return 10 * p
+
+
+def _fmt_num(v: float) -> str:
+    if v == 0:
+        return '0'
+    a = abs(v)
+    if a >= 100:
+        return f'{v:.0f}'
+    if a >= 1:
+        return f'{v:.4g}'
+    return f'{v:.3g}'
+
+
+def _unit_of(label: str) -> str:
+    """從座標軸標題的最後一組括號取出單位，例如「… (µV)」→ µV。"""
+    if not label:
+        return ''
+    t = re.sub(r'<[^>]+>', '', label)
+    m = re.findall(r'\(([^()]*)\)', t)
+    return m[-1].strip() if m else ''
+
+
+def _export_color_map() -> dict:
+    """目前主題的色票 → 淺色色票：深色模式下的淺灰波形印在白紙上會看不見。"""
+    mp = {}
+    for k, v in _LIGHT.items():
+        if k in C and not str(C[k]).startswith('rgba') and not str(v).startswith('rgba'):
+            mp[QColor(C[k]).rgb() & 0xFFFFFF] = QColor(v)
+    return mp
+
+
+def harvest_plot(plot, t0: float, t1: float) -> dict:
+    """把一個 pyqtgraph 軌道目前畫出來的內容取出來（波形、散點、標記）。"""
+    pi = plot.getPlotItem()
+    series, vlines, spans = [], [], []
+    for it in list(pi.items):
+        try:
+            if not it.isVisible():
+                continue
+        except Exception:
+            continue
+        if isinstance(it, pg.PlotDataItem):
+            x, y = it.xData, it.yData
+            if x is None or y is None or len(x) == 0:
+                continue
+            x = np.asarray(x, dtype=float)
+            y = np.asarray(y, dtype=float)
+            m = (x >= t0 - 1e-9) & (x <= t1 + 1e-9)
+            if not np.any(m):
+                continue
+            x, y = x[m], y[m]
+            pen_opt = it.opts.get('pen')
+            if pen_opt is not None:
+                pen = pg.mkPen(pen_opt)
+                if pen.style() != Qt.PenStyle.NoPen:
+                    series.append({'kind': 'line', 'x': x, 'y': y,
+                                   'color': QColor(pen.color()),
+                                   'width': max(0.6, pen.widthF() or 1.0),
+                                   'z': it.zValue()})
+            sym = it.opts.get('symbol')
+            if sym is not None:
+                br = it.opts.get('symbolBrush')
+                col = QColor(pg.mkBrush(br).color()) if br is not None else QColor(C['red'])
+                series.append({'kind': 'scatter', 'x': x, 'y': y, 'color': col,
+                               'size': float(it.opts.get('symbolSize') or 8),
+                               'symbol': sym, 'z': it.zValue() + 100})
+        elif isinstance(it, InfiniteLine):
+            try:
+                if abs(float(it.angle) % 180 - 90) > 1e-6:
+                    continue
+                pos = float(it.value())
+            except Exception:
+                continue
+            if t0 <= pos <= t1:
+                pen = it.pen
+                vlines.append((pos, QColor(pen.color()), max(0.6, pen.widthF() or 1.0)))
+        elif isinstance(it, LinearRegionItem):
+            try:
+                a, b = it.getRegion()
+                col = QColor(it.brush.color())
+            except Exception:
+                continue
+            if col.alpha() == 0 or b < t0 or a > t1:
+                continue
+            spans.append((max(a, t0), min(b, t1), col))
+    series.sort(key=lambda s_: s_['z'])
+    ax = pi.getAxis('left')
+    label = re.sub(r'<[^>]+>', '', str(getattr(ax, 'labelText', '') or ''))
+    return {'series': series, 'vlines': vlines, 'spans': spans,
+            'yr': tuple(pi.getViewBox().viewRange()[1]),
+            'ylabel': label, 'unit': _unit_of(label)}
+
+
+def render_tracks(painter, tracks: list, t0: float, t1: float, opts: dict,
+                  size: tuple):
+    """把軌道畫到任何 QPainter 目標上（SVG／PDF／PNG 共用）。"""
+    W, H = size
+    o = dict(SHOT_DEFAULTS)
+    o.update(opts)
+    p = painter
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    cmap = _export_color_map()
+    ink = QColor('#1D1D1F')
+    dim = QColor('#6E6E73')
+    hair = QColor('#D9D9DE')
+
+    def col(c: QColor) -> QColor:
+        c2 = QColor(cmap.get(c.rgb() & 0xFFFFFF, c))
+        c2.setAlpha(c.alpha())
+        return c2
+
+    if not o['transparent']:
+        p.fillRect(QRectF(0, 0, W, H), QColor('#FFFFFF'))
+
+    lay = shot_layout(len(tracks), o)
+    left, right, top = lay['left'], lay['right'], lay['top']
+    name_h, gap, th = lay['name_h'], lay['gap'], o['track_h']
+    pw = W - left - right
+    span = max(1e-9, t1 - t0)
+
+    f_name = QFont(QApplication.font())
+    f_name.setPixelSize(13)
+    f_name.setWeight(QFont.Weight.DemiBold)
+    f_tick = QFont(QApplication.font())
+    f_tick.setPixelSize(11)
+
+    def xmap(t):
+        return left + (t - t0) / span * pw
+
+    y = top
+    boxes = []
+    for i, tr in enumerate(tracks):
+        if o['names']:
+            p.setFont(f_name)
+            p.setPen(ink)
+            p.drawText(QRectF(left, y, pw, name_h),
+                       int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                       tr['name'])
+            y += name_h
+        box = QRectF(left, y, pw, th)
+        boxes.append(box)
+        y0, y1 = tr['yr']
+        if not (np.isfinite(y0) and np.isfinite(y1)) or y1 <= y0:
+            y0, y1 = -1.0, 1.0
+        ys = y1 - y0
+
+        def ymap(v, _b=box, _y0=y0, _ys=ys):
+            return _b.bottom() - (v - _y0) / _ys * _b.height()
+
+        # 格線與座標軸
+        yt = _nice_step(ys, 4)
+        ticks = [k * yt for k in range(int(math.ceil(y0 / yt)), int(math.floor(y1 / yt)) + 1)]
+        if o['grid']:
+            p.setPen(QPen(hair, 0.6))
+            for v in ticks:
+                p.drawLine(QPointF(box.left(), ymap(v)), QPointF(box.right(), ymap(v)))
+            xt = _nice_step(span, 8)
+            for k in range(int(math.ceil(t0 / xt)), int(math.floor(t1 / xt)) + 1):
+                xx = xmap(k * xt)
+                p.drawLine(QPointF(xx, box.top()), QPointF(xx, box.bottom()))
+        if o['axes']:
+            p.setPen(QPen(dim, 0.8))
+            p.drawLine(QPointF(box.left(), box.top()), QPointF(box.left(), box.bottom()))
+            p.setFont(f_tick)
+            for v in ticks:
+                yy = ymap(v)
+                p.drawLine(QPointF(box.left() - 4, yy), QPointF(box.left(), yy))
+                p.drawText(QRectF(box.left() - 52, yy - 8, 44, 16),
+                           int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                           _fmt_num(v))
+            if tr.get('unit'):
+                p.save()
+                p.translate(14, box.center().y())
+                p.rotate(-90)
+                p.drawText(QRectF(-th / 2, -8, th, 16),
+                           int(Qt.AlignmentFlag.AlignCenter), tr['unit'])
+                p.restore()
+
+        # 標記：區間底色與垂直線
+        p.save()
+        p.setClipRect(box.adjusted(-1, -2, 1, 2))
+        if o['markers']:
+            for a, b, c in tr['spans']:
+                p.fillRect(QRectF(xmap(a), box.top(), xmap(b) - xmap(a), box.height()), col(c))
+        # 波形
+        for sr in tr['series']:
+            if sr['kind'] == 'line':
+                c = QColor('#000000') if o['mono'] else col(sr['color'])
+                if o['mono']:
+                    c.setAlpha(sr['color'].alpha())
+                pen = QPen(c, sr['width'])
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                xs = left + (sr['x'] - t0) / span * pw
+                yv = box.bottom() - (sr['y'] - y0) / ys * box.height()
+                # 分段輸出（每段 ≤ 8000 點，相鄰段重疊 1 點）：Illustrator 單一路徑
+                # 上限 32000 點，過長的路徑在部分軟體裡會被截斷或打不開
+                CH = 8000
+                for k0 in range(0, max(1, len(xs) - 1), CH):
+                    sl = slice(k0, min(len(xs), k0 + CH + 1))
+                    if sl.stop - sl.start >= 2:
+                        p.drawPath(pg.functions.arrayToQPath(xs[sl], yv[sl], connect='finite'))
+            elif sr['kind'] == 'scatter' and o['markers']:
+                c = col(sr['color'])
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(c)
+                r = sr['size'] / 2.0
+                for xv, yv0 in zip(sr['x'], sr['y']):
+                    if not (np.isfinite(xv) and np.isfinite(yv0)):
+                        continue
+                    cx, cy = xmap(xv), ymap(yv0)
+                    if sr['symbol'] in ('t1', 't'):
+                        tri = QPolygonF([QPointF(cx, cy + r * 0.9), QPointF(cx - r, cy - r * 0.9),
+                                         QPointF(cx + r, cy - r * 0.9)])
+                        p.drawPolygon(tri)
+                    else:
+                        p.drawEllipse(QPointF(cx, cy), r, r)
+        if o['markers']:
+            for pos, c, w in tr['vlines']:
+                p.setPen(QPen(col(c), w))
+                xx = xmap(pos)
+                p.drawLine(QPointF(xx, box.top()), QPointF(xx, box.bottom()))
+        p.restore()
+
+        # 振幅比例尺（右側）
+        if o['scalebar'] and not o['axes']:
+            v = _nice_step(ys, 4)
+            hh = v / ys * box.height()
+            xb = box.right() + 12
+            yb = box.bottom() - 6
+            pen = QPen(ink, 1.6)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            p.setPen(pen)
+            p.drawLine(QPointF(xb, yb), QPointF(xb, yb - hh))
+            p.setFont(f_tick)
+            p.drawText(QRectF(xb + 5, yb - hh / 2 - 8, right - 18, 16),
+                       int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                       f"{_fmt_num(v)} {tr.get('unit', '')}".strip())
+        y += th + gap
+
+    if boxes:
+        last = boxes[-1]
+        p.setFont(f_tick)
+        if o['axes']:
+            p.setPen(QPen(dim, 0.8))
+            p.drawLine(QPointF(last.left(), last.bottom()), QPointF(last.right(), last.bottom()))
+            xt = _nice_step(span, 8)
+            for k in range(int(math.ceil(t0 / xt)), int(math.floor(t1 / xt)) + 1):
+                tv = k * xt
+                xx = xmap(tv)
+                p.drawLine(QPointF(xx, last.bottom()), QPointF(xx, last.bottom() + 4))
+                p.drawText(QRectF(xx - 40, last.bottom() + 5, 80, 14),
+                           int(Qt.AlignmentFlag.AlignCenter), _fmt_num(tv))
+            p.drawText(QRectF(last.left(), last.bottom() + 20, last.width(), 16),
+                       int(Qt.AlignmentFlag.AlignCenter), '時間 (s)')
+        elif o['scalebar']:
+            # 時間比例尺（最下面一軌的右下方）
+            v = _nice_step(span, 6)
+            ww = v / span * pw
+            yb = last.bottom() + 12
+            pen = QPen(ink, 1.6)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            p.setPen(pen)
+            p.drawLine(QPointF(last.right() - ww, yb), QPointF(last.right(), yb))
+            txt = f'{_fmt_num(v * 1000)} ms' if v < 1 else f'{_fmt_num(v)} s'
+            p.drawText(QRectF(last.right() - ww - 60, yb + 2, ww + 60, 16),
+                       int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), txt)
+
+
+def shot_layout(n: int, o: dict) -> dict:
+    left = 72 if o['axes'] else 16
+    right = 96 if (o['scalebar'] and not o['axes']) else 20
+    name_h = 22 if o['names'] else 0
+    gap = 14
+    top = 14
+    bottom = 46 if o['axes'] else (40 if o['scalebar'] else 14)
+    H = top + n * (name_h + o['track_h']) + max(0, n - 1) * gap + bottom
+    return {'left': left, 'right': right, 'name_h': name_h, 'gap': gap,
+            'top': top, 'bottom': bottom, 'H': int(H)}
+
+
+def export_tracks_image(path: str, tracks: list, t0: float, t1: float, opts: dict):
+    """依副檔名輸出：.svg（可編輯向量）、.pdf（向量）、.png（透明點陣）。"""
+    o = dict(SHOT_DEFAULTS)
+    o.update(opts)
+    W = int(o['width'])
+    H = shot_layout(len(tracks), o)['H']
+    ext = os.path.splitext(path)[1].lower()
+    if ext == '.svg':
+        from PyQt6.QtSvg import QSvgGenerator
+        gen = QSvgGenerator()
+        gen.setFileName(path)
+        gen.setSize(QSize(W, H))
+        gen.setViewBox(QRect(0, 0, W, H))
+        gen.setResolution(96)
+        gen.setTitle('ECG Analyzer tracks')
+        gen.setDescription(f'{t0:.3f}–{t1:.3f} s')
+        p = QPainter(gen)
+        render_tracks(p, tracks, t0, t1, o, (W, H))
+        p.end()
+    elif ext == '.pdf':
+        from PyQt6.QtGui import QPdfWriter, QPageSize, QPageLayout
+        from PyQt6.QtCore import QSizeF, QMarginsF
+        wr = QPdfWriter(path)
+        wr.setResolution(96)
+        wr.setPageSize(QPageSize(QSizeF(W * 0.75, H * 0.75), QPageSize.Unit.Point))
+        wr.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Point)
+        p = QPainter(wr)
+        sx = wr.width() / W
+        p.scale(sx, sx)
+        render_tracks(p, tracks, t0, t1, o, (W, H))
+        p.end()
+    else:
+        scale = 2.0                                  # 2 倍解析度，放大也清楚
+        img = QImage(int(W * scale), int(H * scale), QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        p = QPainter(img)
+        p.scale(scale, scale)
+        render_tracks(p, tracks, t0, t1, o, (W, H))
+        p.end()
+        img.setDotsPerMeterX(int(96 * scale / 0.0254))
+        img.setDotsPerMeterY(int(96 * scale / 0.0254))
+        img.save(path)
+
+
+class ScreenshotDialog(QDialog):
+    """截圖設定：選擇軌道、時間範圍、格式與樣式。"""
+
+    def __init__(self, parent, entries: list, t0: float, t1: float, duration: float,
+                 opts: dict):
+        super().__init__(parent)
+        self.setWindowTitle('截圖')
+        self.setStyleSheet(_dialog_style())
+        self.setMinimumWidth(480)
+        self._view = (t0, t1)
+        self._grab_window = False
+        o = dict(SHOT_DEFAULTS)
+        o.update(opts or {})
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        # ── 軌道 ──
+        g1 = QGroupBox('軌道')
+        v1 = QVBoxLayout(g1); v1.setSpacing(6)
+        self.chk_tracks = []
+        for key, name in entries:
+            cb = QCheckBox(name)
+            cb.setChecked(True)
+            cb.setProperty('key', key)
+            self.chk_tracks.append(cb)
+            v1.addWidget(cb)
+        lay.addWidget(g1)
+
+        # ── 時間範圍 ──
+        g2 = QGroupBox('時間範圍')
+        v2 = QVBoxLayout(g2); v2.setSpacing(8)
+        self.sp_t0 = QDoubleSpinBox(); self.sp_t1 = QDoubleSpinBox()
+        for sp, v in ((self.sp_t0, t0), (self.sp_t1, t1)):
+            sp.setRange(0.0, max(0.001, duration)); sp.setDecimals(3)
+            sp.setSingleStep(0.5); sp.setSuffix(' s'); sp.setValue(v)
+            sp.setMinimumWidth(120)
+        h = QHBoxLayout(); h.setSpacing(8)
+        h.addWidget(QLabel('起點')); h.addWidget(self.sp_t0)
+        h.addWidget(QLabel('終點')); h.addWidget(self.sp_t1)
+        b_view = QPushButton('目前視窗')
+        b_view.setAutoDefault(False)
+        b_view.setToolTip('改回目前畫面上的時間範圍')
+        b_view.clicked.connect(self._use_view)
+        h.addWidget(b_view)
+        h.addStretch()
+        v2.addLayout(h)
+        self.lbl_dur = QLabel('')
+        self.lbl_dur.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
+        v2.addWidget(self.lbl_dur)
+        for sp in (self.sp_t0, self.sp_t1):
+            sp.valueChanged.connect(self._upd_dur)
+        self._upd_dur()
+        lay.addWidget(g2)
+
+        # ── 格式 ──
+        g3 = QGroupBox('格式')
+        v3 = QVBoxLayout(g3); v3.setSpacing(8)
+        self.rb_fmt = [QRadioButton(t) for t in ('SVG', 'PDF', 'PNG')]
+        bg = QButtonGroup(self)
+        for k, rb in enumerate(self.rb_fmt):
+            bg.addButton(rb, k)
+        self.rb_fmt[{'svg': 0, 'pdf': 1, 'png': 2}.get(o['fmt'], 0)].setChecked(True)
+        seg = segmented_from_radios(self.rb_fmt)
+        seg.setFixedWidth(240)
+        v3.addWidget(seg)
+        self.lbl_fmt = QLabel('')
+        self.lbl_fmt.setWordWrap(True)
+        self.lbl_fmt.setStyleSheet(f'color:{C["dim"]};font-size:12px;')
+        v3.addWidget(self.lbl_fmt)
+        for rb in self.rb_fmt:
+            rb.toggled.connect(self._upd_fmt)
+        self._upd_fmt()
+        lay.addWidget(g3)
+
+        # ── 樣式 ──
+        g4 = QGroupBox('樣式')
+        grid = QGridLayout(g4)
+        grid.setHorizontalSpacing(18); grid.setVerticalSpacing(8)
+        self.chk_transparent = QCheckBox('移除背景（透明）')
+        self.chk_axes = QCheckBox('座標軸與刻度')
+        self.chk_grid = QCheckBox('格線')
+        self.chk_scale = QCheckBox('比例尺')
+        self.chk_names = QCheckBox('軌道名稱')
+        self.chk_markers = QCheckBox('R-peak 與標記')
+        self.chk_mono = QCheckBox('波形改為黑色')
+        for k, (cb, key) in enumerate((
+                (self.chk_transparent, 'transparent'), (self.chk_mono, 'mono'),
+                (self.chk_scale, 'scalebar'), (self.chk_names, 'names'),
+                (self.chk_axes, 'axes'), (self.chk_grid, 'grid'),
+                (self.chk_markers, 'markers'))):
+            cb.setChecked(bool(o[key]))
+            grid.addWidget(cb, k // 2, k % 2)
+        self.chk_scale.setToolTip('不顯示座標軸時，用比例尺標出振幅與時間長度')
+        self.chk_axes.toggled.connect(lambda on: self.chk_scale.setEnabled(not on))
+        self.chk_scale.setEnabled(not self.chk_axes.isChecked())
+        self.sp_w = QSpinBox(); self.sp_w.setRange(400, 8000); self.sp_w.setSingleStep(100)
+        self.sp_w.setValue(int(o['width'])); self.sp_w.setSuffix(' px')
+        self.sp_h = QSpinBox(); self.sp_h.setRange(60, 2000); self.sp_h.setSingleStep(20)
+        self.sp_h.setValue(int(o['track_h'])); self.sp_h.setSuffix(' px')
+        hs = QHBoxLayout(); hs.setSpacing(8)
+        hs.addWidget(QLabel('圖寬')); hs.addWidget(self.sp_w)
+        hs.addWidget(QLabel('每軌高度')); hs.addWidget(self.sp_h); hs.addStretch()
+        grid.addLayout(hs, 4, 0, 1, 2)
+        lay.addWidget(g4)
+
+        # ── 按鈕 ──
+        btns = QHBoxLayout(); btns.setSpacing(8)
+        b_win = QPushButton('整個視窗畫面…')
+        b_win.setAutoDefault(False)
+        b_win.setToolTip('像以前一樣，把整個程式視窗存成 PNG')
+        b_win.clicked.connect(self._whole_window)
+        btns.addWidget(b_win)
+        btns.addStretch()
+        b_cancel = QPushButton('取消'); b_cancel.setAutoDefault(False)
+        b_cancel.clicked.connect(self.reject)
+        self.b_ok = QPushButton('儲存…'); self.b_ok.setDefault(True)
+        self.b_ok.clicked.connect(self._ok)
+        btns.addWidget(b_cancel); btns.addWidget(self.b_ok)
+        lay.addLayout(btns)
+
+    def _use_view(self):
+        self.sp_t0.setValue(self._view[0])
+        self.sp_t1.setValue(self._view[1])
+
+    def _upd_dur(self, *_):
+        d = self.sp_t1.value() - self.sp_t0.value()
+        self.lbl_dur.setText(f'長度 {d:.3f} s' if d > 0 else '終點必須晚於起點')
+
+    def _upd_fmt(self, *_):
+        i = [r.isChecked() for r in self.rb_fmt].index(True) if any(
+            r.isChecked() for r in self.rb_fmt) else 0
+        self.lbl_fmt.setText((
+            'SVG：向量圖，可在 Illustrator、Inkscape、PowerPoint、Keynote 裡逐條修改線條、顏色與文字。',
+            'PDF：向量圖，可在 Illustrator、Affinity 等軟體中編輯，也方便直接放進論文。',
+            'PNG：點陣圖（2 倍解析度），移除背景時為透明底，可直接疊在投影片上。')[i])
+
+    def _whole_window(self):
+        self._grab_window = True
+        self.accept()
+
+    def _ok(self):
+        if self.sp_t1.value() - self.sp_t0.value() <= 0:
+            QMessageBox.warning(self, '時間範圍', '終點必須晚於起點。')
+            return
+        if not any(cb.isChecked() for cb in self.chk_tracks):
+            QMessageBox.warning(self, '軌道', '請至少選擇一個軌道。')
+            return
+        self.accept()
+
+    def result_opts(self) -> dict:
+        return {
+            'fmt': ('svg', 'pdf', 'png')[[r.isChecked() for r in self.rb_fmt].index(True)],
+            'transparent': self.chk_transparent.isChecked(),
+            'axes': self.chk_axes.isChecked(), 'grid': self.chk_grid.isChecked(),
+            'scalebar': self.chk_scale.isChecked(), 'names': self.chk_names.isChecked(),
+            'markers': self.chk_markers.isChecked(), 'mono': self.chk_mono.isChecked(),
+            'width': int(self.sp_w.value()), 'track_h': int(self.sp_h.value()),
+        }
+
+    def selected_keys(self) -> list:
+        return [cb.property('key') for cb in self.chk_tracks if cb.isChecked()]
+
+    def time_range(self) -> tuple:
+        return float(self.sp_t0.value()), float(self.sp_t1.value())
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -9890,7 +10737,7 @@ class MainWindow(QMainWindow):
             '測量': 'ruler', '偵測 R-peaks': 'waveform', '編輯 R-peak': 'pencil',
             '清除 R-peak': 'trash', '疊心電成分': 'layers', '截圖': 'camera',
             '前往時間點': 'clock', '說明': 'help',
-            '濾波...': 'slider', '匯入實驗記錄': 'import',
+            '濾波...': 'slider', '匯入實驗記錄': 'import', '偵測設定...': 'gear',
             'SKNA 區間分析...': 'chart',
         }
 
@@ -9999,6 +10846,8 @@ class MainWindow(QMainWindow):
         bucket[0] = self._tb_ecg
         act('偵測 R-peaks', '自動偵測 R-peak 並計算 RR 間距 (P)',
             self._detect_peaks, 'P')
+        push('偵測設定...', '調整 R-peak 自動偵測的條件（頻帶、門檻、最小間距…）',
+             self._open_rpeak_settings)
         self.act_peak_edit = act(
             '編輯 R-peak',
             '手動修正 R-peak：點擊已標記的峰值可刪除，'
@@ -10036,7 +10885,8 @@ class MainWindow(QMainWindow):
 
         # ══ 共用（尾端）═══════════════════════════════════════════════════
         bucket[0] = None
-        act('截圖', '儲存目前畫面 (Q)', self._screenshot, 'Q')
+        act('截圖', '選擇軌道與時間範圍，輸出可編輯的 SVG／PDF 或透明 PNG (Q)',
+            self._screenshot, 'Q')
         act('前往時間點', '跳到指定時間點 (G)', self._show_goto_dialog, 'G')
         act('說明', '快捷鍵說明', self._show_help)
 
@@ -10368,6 +11218,21 @@ class MainWindow(QMainWindow):
             self.waveform._draw()
             self.lbl_status.setText(
                 f'時間戳記已儲存：{rec["label"]}  {rec["t_start_hms"]}')
+
+    def _open_rpeak_settings(self):
+        global RPEAK_CFG
+        wf = self.waveform
+        fbp = (wf.bp_lo, wf.bp_hi) if wf.bp_enabled else None
+        dlg = RpeakSettingsDialog(self, RPEAK_CFG, fbp)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        RPEAK_CFG = dlg.get_settings()
+        rpeak_cfg_save(RPEAK_CFG)
+        changed = [k for k in RPEAK_DEFAULTS if RPEAK_CFG[k] != RPEAK_DEFAULTS[k]]
+        self.lbl_status.setText('R-peak 偵測設定已更新'
+                                + (f'（{len(changed)} 項與預設不同）' if changed else '（預設值）'))
+        if self.ecg_data is not None:
+            self._detect_peaks()
 
     def _open_filter_dialog(self):
         dlg = FilterSettingsDialog(
@@ -11295,15 +12160,90 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText(
             f'已匯入 {len(valid)} 筆時間戳記（來自 {os.path.basename(path)}）')
 
+    def _shot_entries(self) -> list:
+        """目前看得到、可以截圖的軌道：(key, 名稱, plot)。"""
+        wf = self.waveform
+        num = {id(wf.plot_wave): 1, id(wf.plot_wave2): 2, id(wf.plot_wave3): 3}
+        for k, xt in enumerate(wf._xtracks):
+            num[id(xt['plot'])] = 4 + k
+        plots = list(wf._track_plots())
+        if wf.plot_rr.isVisible() and wf.plot_rr not in plots:
+            plots.append(wf.plot_rr)
+        out = []
+        for p in plots:
+            lab = re.sub(r'<[^>]+>', '', str(
+                p.getPlotItem().getAxis('left').labelText or '')).strip()
+            title = 'RR 間距' if p is wf.plot_rr else f'軌道 {num.get(id(p), "?")}'
+            out.append((len(out), f'{title}：{lab}' if lab else title, p))
+        return out
+
     def _screenshot(self):
         if self.ecg_data is None:
             return
+        wf = self.waveform
+        ents = self._shot_entries()
+        st = QSettings(_SETTINGS_ORG, _SETTINGS_APP)
+        try:
+            saved = json.loads(str(st.value('shot_opts', '') or '{}'))
+        except Exception:
+            saved = {}
+        dlg = ScreenshotDialog(self, [(k, n) for k, n, _p in ents], wf.t_start, wf.t_end,
+                               self.ecg_data.duration, saved)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
         base = os.path.splitext(self.ecg_data.path)[0]
-        now  = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-        path = f'{base}_screenshot_{now}.png'
-        pixmap = self.grab()
-        pixmap.save(path)
-        self.lbl_status.setText(f'截圖已儲存：{os.path.basename(path)}')
+        now = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        if dlg._grab_window:
+            path = f'{base}_screenshot_{now}.png'
+            self.grab().save(path)
+            self.lbl_status.setText(f'截圖已儲存：{os.path.basename(path)}')
+            return
+        o = dlg.result_opts()
+        st.setValue('shot_opts', json.dumps(o))
+        a, b = dlg.time_range()
+        keys = dlg.selected_keys()
+        ext = o['fmt']
+        filt = {'svg': 'SVG 向量圖 (*.svg)', 'pdf': 'PDF 向量圖 (*.pdf)',
+                'png': 'PNG 圖片 (*.png)'}[ext]
+        path, _ = QFileDialog.getSaveFileName(
+            self, '儲存截圖', f'{base}_tracks_{now}.{ext}', filt)
+        if not path:
+            return
+        if not path.lower().endswith('.' + ext):
+            path += '.' + ext
+
+        # 把波形區暫時移到要截取的範圍、用較高的點數重畫，取出各軌資料後再還原
+        old = (wf.t_start, wf.t_end)
+        _set_wait_cursor()
+        self.lbl_status.setText('正在產生截圖…')
+        QApplication.processEvents()
+        tracks = []
+        try:
+            wf._export_pts = 60_000
+            wf.show_range(a, b)
+            ta, tb = wf.t_start, wf.t_end
+            by_key = {k: (n, p) for k, n, p in ents}
+            for k in keys:
+                if k not in by_key:
+                    continue
+                name, p = by_key[k]
+                d = harvest_plot(p, ta, tb)
+                d['name'] = name
+                tracks.append(d)
+        finally:
+            wf._export_pts = 0
+            wf.show_range(*old)
+            if sys.platform != 'darwin':
+                QApplication.restoreOverrideCursor()
+        try:
+            export_tracks_image(path, tracks, ta, tb, o)
+        except Exception as e:
+            QMessageBox.warning(self, '截圖失敗', f'無法儲存截圖：\n{e}')
+            self.lbl_status.setText('截圖失敗')
+            return
+        self.lbl_status.setText(
+            f'截圖已儲存：{os.path.basename(path)}（{len(tracks)} 軌，'
+            f'{ta:.3f}–{tb:.3f} s）')
 
     def _show_help(self):
         QMessageBox.information(self, '快捷鍵說明', f"""
@@ -11657,6 +12597,8 @@ def main():
         _f.setPixelSize(13)
         app.setFont(_f)
     apply_app_palette(app)
+    global RPEAK_CFG
+    RPEAK_CFG = rpeak_cfg_load()
     # 群組框標題的預留高度要等 QApplication 建好、能量字型之後才算得出來
     global STYLESHEET
     _gm = group_title_margin(12, None) + 4
